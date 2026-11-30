@@ -33,6 +33,22 @@ in the same order, and concatenates by position. A store's `var` also marks the
 dataset's assayed genes in a `measured` column, and the result leaves that column out,
 because the result spans datasets.
 
+`get_obs` returns the `obs` of the selected cells as a DataFrame. It reads no `X`,
+and `column_names` limits the columns that it reads.
+
+    obs = census.get_obs("homo_sapiens", {"tissue": "lung"}, column_names=["sex"])
+
+`get_var` returns the `var` of an organism, which is the pinned gene reference as the
+stores hold it. It reads one store.
+
+    var = census.get_var("homo_sapiens")
+
+`get_presence_matrix` returns the genes that each dataset of an organism measured, as
+a boolean DataFrame of `dataset_id` by `feature_id`. It opens every store of the
+organism.
+
+    presence = census.get_presence_matrix("homo_sapiens")
+
 `count_cells` counts the selected cells and opens no store. It sums the cell counts
 that each catalog row holds. Its filter takes the columns of
 `catalog.COUNTED` and `dataset_id`.
@@ -53,6 +69,7 @@ from typing import Any, cast
 import anndata
 import numpy as np
 import pandas as pd
+import pyarrow as pa  # type: ignore[import-untyped]  # pyarrow has no types
 import scipy.sparse as sp
 import zarr
 from anndata.io import read_elem, sparse_dataset
@@ -79,7 +96,8 @@ class SourceConflict(ValueError):
 class Census:
     """`Census` holds a set of opened sources.
 
-    Each call to `get_anndata` or `count_cells` runs one query over them.
+    Each call to `get_anndata`, `get_obs`, `get_var`, `get_presence_matrix`, or
+    `count_cells` runs one query over them.
     """
 
     def __init__(self, sources: Sequence[PathLike]) -> None:
@@ -164,12 +182,8 @@ class Census:
         if not result.obs_names.is_unique:
             raise SourceConflict("the cell key is not unique across the result")
         # Each part carries only the var index. The stores record one reference
-        # version and one index, so the first store supplies the var columns,
-        # except the assayed genes of its own dataset.
-        var = cast(
-            "pd.DataFrame", read_elem(open_store(uris[0], bucket_clients)["var"])
-        )
-        result.var = var.drop(columns=MEASURED_COLUMN, errors="ignore")
+        # version and one index, so the first store supplies the var columns.
+        result.var = _read_var(records[0], bucket_clients)
         result.uns["census2"] = {
             "sources": self.sources,
             "releases": dict(self.releases),
@@ -177,6 +191,103 @@ class Census:
             "stores_opened": len(rows),
         }
         return result
+
+    def get_obs(
+        self,
+        organism: str,
+        obs_filter: Filter | None = None,
+        *,
+        column_names: Sequence[str] | None = None,
+        max_workers: int = 1,
+    ) -> pd.DataFrame | None:
+        """Return the `obs` of the selected cells of `organism`, without a read of `X`.
+
+        The frame equals the `obs` of the result of `get_anndata` for the same
+        filter. It has the same cells and the same index, and the SDK applies the
+        same checks. Return None when no cell matches.
+
+        `column_names` names the columns of the result, in that order. From each
+        store, the SDK then reads only these columns, the filter columns,
+        `dataset_id`, and `observation_joinid`. A store without a named column
+        raises ValueError. Without `column_names`, the result has the columns that
+        all opened stores hold.
+
+        `max_workers` has the same function as in `get_anndata`.
+        """
+        canonical = _catalog.canonicalize(obs_filter)
+        rows = _catalog.exclude(self.catalog, organism, canonical)
+        _check_composition(rows, ORGANISMS[organism]["version"])
+
+        records = cast("list[dict[str, Any]]", rows.to_dict("records"))
+        bucket_clients = _catalog.clients(rows["store_uri"].astype(str))
+
+        def read(row: dict[str, Any]) -> anndata.AnnData:
+            group = _open_row_store(row, bucket_clients)
+            return anndata.AnnData(
+                obs=_read_obs(group, row, canonical, column_names)[0]
+            )
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            parts = list(pool.map(read, records))
+        if not sum(part.n_obs for part in parts):
+            return None
+        # `anndata.concat` gives the frame the dtypes of the `get_anndata` result.
+        result = cast("pd.DataFrame", anndata.concat(parts, join="inner").obs)
+        if not result.index.is_unique:
+            raise SourceConflict("the cell key is not unique across the result")
+        return result
+
+    def get_var(self, organism: str) -> pd.DataFrame:
+        """Return the `var` of `organism`: the pinned gene reference, as the stores hold it.
+
+        The frame is the `var` of a `get_anndata` result. Every store of one organism
+        holds the same reference (design 1.5), so the SDK reads the `var` of one
+        store. The frame leaves out the `measured` column, which describes one dataset.
+
+        Every catalog row of the organism must record the gene reference version
+        that the SDK pins. Sources that hold no store of the organism raise
+        ValueError.
+        """
+        rows = _catalog.exclude(self.catalog, organism, None)
+        if not len(rows):
+            raise ValueError(f"the sources hold no store of {organism}")
+        _check_reference(rows, ORGANISMS[organism]["version"])
+        row = cast("dict[str, Any]", rows.iloc[0].to_dict())
+        return _read_var(row, _catalog.clients([str(row["store_uri"])]))
+
+    def get_presence_matrix(
+        self, organism: str, *, max_workers: int = 1
+    ) -> pd.DataFrame:
+        """Return the genes that each dataset of `organism` measured.
+
+        The result is a boolean DataFrame. It has one row for each store of the
+        organism, in catalog order, and the index is the `dataset_id`. It has one
+        column for each gene of `get_var`, in reference order, and the column
+        labels are the `feature_id`s. A value is True when the dataset measured
+        the gene.
+
+        The call opens every store of the organism, and it reads only the
+        `measured` column of `var` from each. `get_var` supplies the genes, so the
+        first store opens one more time. `max_workers` is the largest number of
+        stores that the SDK reads at the same time.
+
+        The SDK applies the checks of `get_var`. It also checks that each store
+        holds one `measured` value for each gene of the reference. It does not
+        compare the gene identifiers of each store.
+        """
+        genes = self.get_var(organism).index
+        rows = _catalog.exclude(self.catalog, organism, None)
+        uris = list(rows["store_uri"].astype(str))
+        bucket_clients = _catalog.clients(uris)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            measured = list(
+                pool.map(
+                    lambda row: _read_measured(row, len(genes), bucket_clients),
+                    cast("list[dict[str, Any]]", rows.to_dict("records")),
+                )
+            )
+        datasets = list(rows["dataset_id"].astype(str))
+        return pd.DataFrame(np.stack(measured), index=datasets, columns=genes)
 
     def count_cells(
         self,
@@ -247,15 +358,30 @@ def open_census(sources: Sequence[PathLike]) -> Census:
 def _check_composition(rows: pd.DataFrame, pinned: str) -> None:
     """Design 4.3: the checks before concatenation. Name the conflicting values.
 
-    Every row must record the `gene_reference_version` that this SDK pins for the
-    organism. The SDK does not remap a store onto another reference. A row that
-    records none has no summary record that names the reference of its store. A
-    catalog without the column records none.
+    Every row must record the pinned gene reference (`_check_reference`).
 
     Spatial and non-spatial stores do not compose. A row that records no
     `spatial` value cannot prove that its store composes with another, so a
     result of two or more stores refuses it. One store always composes with
     itself. A catalog without the column records no value.
+    """
+    _check_reference(rows, pinned)
+    if len(rows) < 2:
+        return
+    spatial = _catalog.recorded(rows, "spatial")
+    unknown = [d for d, v in zip(rows["dataset_id"], spatial, strict=True) if v is None]
+    if unknown:
+        raise SourceConflict(f"no spatial value is recorded for {sorted(unknown)}")
+    if len({bool(v) for v in spatial}) > 1:
+        raise SourceConflict("spatial and non-spatial stores in one result")
+
+
+def _check_reference(rows: pd.DataFrame, pinned: str) -> None:
+    """Every row records the `gene_reference_version` that this SDK pins for the organism.
+
+    The SDK does not remap a store onto another reference. A row that records
+    none has no summary record that names the reference of its store. A catalog
+    without the column records none.
     """
     recorded = _catalog.recorded(rows, "gene_reference_version")
     missing = sorted(
@@ -268,14 +394,6 @@ def _check_composition(rows: pd.DataFrame, pinned: str) -> None:
         raise SourceConflict(
             f"gene_reference_version {versions} differs from the pinned {pinned!r}"
         )
-    if len(rows) < 2:
-        return
-    spatial = _catalog.recorded(rows, "spatial")
-    unknown = [d for d, v in zip(rows["dataset_id"], spatial, strict=True) if v is None]
-    if unknown:
-        raise SourceConflict(f"no spatial value is recorded for {sorted(unknown)}")
-    if len({bool(v) for v in spatial}) > 1:
-        raise SourceConflict("spatial and non-spatial stores in one result")
 
 
 def _mask(obs: pd.DataFrame, obs_filter: CanonicalFilter) -> np.ndarray:
@@ -303,6 +421,69 @@ def _hit(value: Any, column: str, wanted: frozenset[str]) -> bool:
     return not pd.isna(value) and bool(wanted & set(members(str(value), column)))
 
 
+def _read_obs(
+    group: zarr.Group,
+    row: dict[str, Any],
+    obs_filter: CanonicalFilter,
+    column_names: Sequence[str] | None = None,
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """The `obs` of the selected cells of one store, and their row positions.
+
+    The index is the cell key, `<dataset_id>_<observation_joinid>`, and it has no
+    name. `column_names` names the columns of the frame. Without it, the frame has
+    every column of the store.
+    """
+    store_uri = str(row["store_uri"])
+    obs_group = group["obs"]
+    if not isinstance(obs_group, zarr.Group):
+        raise TypeError(f"{store_uri}: obs must be an encoded dataframe")
+    # To read obs faster, the SDK decodes the two per-cell string columns only
+    # where the result needs them. It does not read the index (the source cell
+    # names), because the result replaces the index with the cell key. It reads
+    # the cell key after the filter, for the kept cells only.
+    columns = cast("list[str]", obs_group.attrs["column-order"])
+    key = "observation_joinid"
+    named = columns if column_names is None else list(dict.fromkeys(column_names))
+    absent = sorted(set(named) - set(columns))
+    if absent:
+        raise ValueError(f"{store_uri}: obs has no column {absent}")
+    # The filter and the dataset check need their columns also when the frame
+    # leaves them out.
+    needed = {*named, *obs_filter, "dataset_id"} - {key}
+    obs = pd.DataFrame(
+        {
+            name: _read_obs_column(obs_group[name], row.get(name), name)
+            for name in columns
+            if name in needed
+        }
+    )
+    dataset_id = str(row["dataset_id"])
+    _check_dataset_id(obs, dataset_id, store_uri)
+    keep = np.flatnonzero(_mask(obs, obs_filter))
+    obs = obs.iloc[keep].copy()
+    if key in columns:
+        obs[key] = _read_column_rows(obs_group[key], keep)
+    _check_cell_key(obs, store_uri)
+    # pandas gives the index the name of the key column. `write_h5ad` refuses an
+    # index name that is also a column with other values, so the index has no name.
+    obs.index = pd.Index(dataset_id + "_" + obs[key].astype(str)).rename(None)
+    return obs[named], keep
+
+
+def _open_row_store(
+    row: dict[str, Any], bucket_clients: _catalog.Clients | None
+) -> zarr.Group:
+    """Open the store of a catalog row. A store that does not exist fails the query (design 4.4)."""
+    try:
+        return open_store(row["store_uri"], bucket_clients)
+    except FileNotFoundError as e:
+        # zarr names only the path, so this error adds the dataset and the source.
+        raise FileNotFoundError(
+            f"{row['store_uri']}: no store for the dataset {row['dataset_id']} "
+            f"of the source {row['source']}"
+        ) from e
+
+
 def _read_store(
     row: dict[str, Any],
     obs_filter: CanonicalFilter,
@@ -316,37 +497,8 @@ def _read_store(
     the layers to calculate from the counts. `bucket_clients` holds the obstore clients
     of the query (`catalog.clients`).
     """
-    try:
-        group = open_store(row["store_uri"], bucket_clients)
-    except FileNotFoundError as e:
-        # zarr names only the path. A missing store fails the query (design 4.4).
-        raise FileNotFoundError(
-            f"{row['store_uri']}: no store for the dataset {row['dataset_id']} "
-            f"of the source {row['source']}"
-        ) from e
-    obs_group = group["obs"]
-    if not isinstance(obs_group, zarr.Group):
-        raise TypeError(f"{row['store_uri']}: obs must be an encoded dataframe")
-    # To read obs faster, the SDK decodes the two per-cell string columns only
-    # where the result needs them. It does not read the index (the source cell
-    # names), because the result replaces the index with the cell key. It reads
-    # the cell key after the filter, for the kept cells only.
-    columns = cast("list[str]", obs_group.attrs["column-order"])
-    key = "observation_joinid"
-    obs = pd.DataFrame(
-        {
-            name: _read_obs_column(obs_group[name], row.get(name), name)
-            for name in columns
-            if name != key
-        }
-    )
-    dataset_id = str(row["dataset_id"])
-    _check_dataset_id(obs, dataset_id, str(row["store_uri"]))
-    keep = np.flatnonzero(_mask(obs, obs_filter))
-    obs = obs.iloc[keep].copy()
-    if key in columns:
-        obs.insert(columns.index(key), key, _read_column_rows(obs_group[key], keep))
-    _check_cell_key(obs, str(row["store_uri"]))
+    group = _open_row_store(row, bucket_clients)
+    obs, keep = _read_obs(group, row, obs_filter)
     var_group = group["var"]
     if not isinstance(var_group, zarr.Group):
         raise TypeError(f"{row['store_uri']}: var must be an encoded dataframe")
@@ -362,8 +514,34 @@ def _read_store(
             length = np.asarray(read_elem(var_group["feature_length"]), dtype=np.int64)
         computed["normalized"] = _normalize.normalized(x, full_gene, length)
 
-    obs.index = pd.Index(dataset_id + "_" + obs["observation_joinid"].astype(str))
     return anndata.AnnData(X=x, obs=obs, var=var, layers=computed)
+
+
+def _read_var(row: dict[str, Any], bucket_clients: _catalog.Clients) -> pd.DataFrame:
+    """The `var` of the store of a catalog row, without the assayed genes of its own dataset."""
+    var = cast("pd.DataFrame", read_elem(_open_row_store(row, bucket_clients)["var"]))
+    return var.drop(columns=MEASURED_COLUMN, errors="ignore")
+
+
+def _read_measured(
+    row: dict[str, Any], n_genes: int, bucket_clients: _catalog.Clients
+) -> np.ndarray:
+    """The `measured` column of the store of a catalog row: True for each assayed gene."""
+    store_uri = str(row["store_uri"])
+    var_group = _open_row_store(row, bucket_clients)["var"]
+    if not isinstance(var_group, zarr.Group):
+        raise TypeError(f"{store_uri}: var must be an encoded dataframe")
+    if MEASURED_COLUMN not in var_group:
+        raise ValueError(f"{store_uri}: var has no {MEASURED_COLUMN} column")
+    node = var_group[MEASURED_COLUMN]
+    if not isinstance(node, zarr.Array) or node.dtype != np.bool_:
+        raise TypeError(f"{store_uri}: var {MEASURED_COLUMN} must be a boolean array")
+    if node.shape != (n_genes,):
+        raise ValueError(
+            f"{store_uri}: var {MEASURED_COLUMN} holds {node.size} values, and "
+            f"the reference has {n_genes} genes"
+        )
+    return np.asarray(node[:])
 
 
 def _read_obs_column(node: zarr.Array[Any] | zarr.Group, listed: Any, name: str) -> Any:
@@ -417,7 +595,8 @@ def _read_column_rows(node: zarr.Array[Any] | zarr.Group, rows: np.ndarray) -> A
     """The values of one `obs` column at the row positions `rows`.
 
     For a nullable string column, the SDK makes strings for these rows only. The
-    dtype is the one that `anndata` reads for the same column.
+    dtype is the one that `anndata` reads for the same column. The SDK builds the
+    pandas array through pyarrow, which is faster than the pandas conversion.
     """
     if node.attrs.get("encoding-type") != "nullable-string-array":
         return pd.array(cast("Any", read_elem(node)))[rows]
@@ -430,9 +609,14 @@ def _read_column_rows(node: zarr.Array[Any] | zarr.Group, rows: np.ndarray) -> A
     values, mask = node["values"], node["mask"]
     if not (isinstance(values, zarr.Array) and isinstance(mask, zarr.Array)):
         raise TypeError(f"{node.store_path} must hold a values and a mask array")
-    result: Any = pd.array(np.asarray(values.oindex[rows]), dtype=dtype)
-    result[np.asarray(mask.oindex[rows])] = pd.NA
-    return result
+    strings = np.asarray(values.oindex[rows])
+    nulls = np.asarray(mask.oindex[rows])
+    try:
+        arrow = pa.array(strings, mask=nulls)
+    except pa.ArrowNotImplementedError:
+        # pyarrow before 26 does not read the NumPy string dtype.
+        arrow = pa.array(strings.astype(object), mask=nulls)
+    return pd.array(arrow, dtype=dtype)
 
 
 def _check_cell_key(obs: pd.DataFrame, store_uri: str) -> None:

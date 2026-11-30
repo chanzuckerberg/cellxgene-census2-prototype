@@ -311,10 +311,11 @@ def test_a_missing_store_fails_the_query(live: dict[str, Path]) -> None:
     # `open_census` opens no store.
     census = census2_sdk.open_census([manifest])
     assert census.count_cells("homo_sapiens") == 75
-    with pytest.raises(FileNotFoundError) as error:
-        census.get_anndata("homo_sapiens")
-    for part in (str(store), "ds-b", str(manifest)):
-        assert part in str(error.value)
+    for call in (census.get_anndata, census.get_obs, census.get_presence_matrix):
+        with pytest.raises(FileNotFoundError) as error:
+            call("homo_sapiens")
+        for part in (str(store), "ds-b", str(manifest)):
+            assert part in str(error.value)
     # A query that excludes the dataset does not open its store.
     assert query(census, {"dataset_id": "ds-a"}).n_obs == 30
 
