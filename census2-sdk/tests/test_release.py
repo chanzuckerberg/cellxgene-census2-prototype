@@ -340,13 +340,16 @@ def test_the_snapshot_is_the_live_catalog_content(live: dict[str, Path]) -> None
     directory = built(live)
     snapshot = (directory / release.CATALOG_NAME).read_bytes()
     assert snapshot == live["catalog"].read_bytes()
-    files = {str(p.relative_to(directory)) for p in directory.rglob("*") if p.is_file()}
-    assert files == {
+    files = {
+        p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file()
+    }
+    # The other files are those of the one presence store.
+    store = "presence/homo_sapiens.zarr/"
+    assert {f for f in files if not f.startswith(store)} == {
         release.CATALOG_NAME,
-        "presence/homo_sapiens.parquet",
-        "aggregates/var.parquet",
         release.MANIFEST_NAME,
     }
+    assert store + "zarr.json" in files
 
 
 def test_the_manifest_pins_the_stores_and_the_files(live: dict[str, Path]) -> None:
@@ -368,24 +371,33 @@ def test_the_manifest_pins_the_stores_and_the_files(live: dict[str, Path]) -> No
     assert manifest["files"] == others
 
 
-def test_the_presence_rows_are_the_measured_columns(live: dict[str, Path]) -> None:
-    directory = built(live)
-    table = pd.read_parquet(directory / "presence" / "homo_sapiens.parquet")
-    assert list(table.columns) == ["dataset_id", "dataset_version_id", "measured"]
-    assert list(table["dataset_id"]) == list(STORES)
-    assert list(table["dataset_version_id"]) == [f"v-{d}" for d in STORES]
-    for dataset_id, positions in zip(
-        table["dataset_id"], table["measured"], strict=True
-    ):
-        assert [REFERENCE_IDS[j] for j in positions] == STORES[dataset_id][1]
+def presence_store(directory: Path, organism: str) -> anndata.AnnData:
+    """The presence store of one organism, as a plain anndata read gives it."""
+    return anndata.read_zarr(directory / "presence" / f"{organism}.zarr")
 
 
-def test_the_aggregates_add_the_fixture_matrices(live: dict[str, Path]) -> None:
-    directory = built(live)
-    table = pd.read_parquet(directory / "aggregates" / "var.parquet")
-    assert list(table.columns) == ["organism", "feature_id", "nnz", "n_measured_obs"]
-    assert set(table["organism"]) == {"homo_sapiens"}
-    assert list(table["feature_id"]) == REFERENCE_IDS
+def test_the_presence_store_holds_the_measured_genes(live: dict[str, Path]) -> None:
+    store = presence_store(built(live), "homo_sapiens")
+    assert store.obs.index.name == "dataset_id"
+    assert list(store.obs_names) == list(STORES)
+    assert list(store.obs.columns) == ["dataset_version_id"]
+    assert list(store.obs["dataset_version_id"]) == [f"v-{d}" for d in STORES]
+    assert store.var.index.name == "feature_id"
+    assert list(store.var_names) == REFERENCE_IDS
+    assert isinstance(store.X, np.ndarray)
+    assert store.X.dtype == np.bool_
+    for dataset_id, flags in zip(store.obs_names, store.X, strict=True):
+        assert list(np.asarray(REFERENCE_IDS)[flags]) == STORES[dataset_id][1]
+    # The store holds the matrix that the SDK reads from the stores.
+    census = census2_sdk.open_census([live["catalog"]])
+    pd.testing.assert_frame_equal(
+        store.to_df(), census.get_presence_matrix("homo_sapiens"), check_names=False
+    )
+
+
+def test_the_presence_store_holds_the_gene_totals(live: dict[str, Path]) -> None:
+    var = presence_store(built(live), "homo_sapiens").var
+    assert list(var.columns) == ["nnz", "n_measured_obs"]
     # The expected values come from the matrices that the fixture wrote.
     nnz = np.zeros(len(REFERENCE_IDS), dtype=np.int64)
     n_measured_obs = np.zeros(len(REFERENCE_IDS), dtype=np.int64)
@@ -393,9 +405,9 @@ def test_the_aggregates_add_the_fixture_matrices(live: dict[str, Path]) -> None:
         counts = X(make_store(dataset_id, *spec, seed=seed)).toarray()
         nnz += np.count_nonzero(counts, axis=0)
         n_measured_obs += np.isin(REFERENCE_IDS, spec[1]) * spec[0]
-    assert table["nnz"].dtype == table["n_measured_obs"].dtype == np.int64
-    assert list(table["nnz"]) == list(nnz)
-    assert list(table["n_measured_obs"]) == list(n_measured_obs)
+    assert var["nnz"].dtype == var["n_measured_obs"].dtype == np.int64
+    assert list(var["nnz"]) == list(nnz)
+    assert list(var["n_measured_obs"]) == list(n_measured_obs)
     # Each store measured a part of the genes, and no gene has more cells than that.
     assert 0 < nnz.sum() < n_measured_obs.sum()
     assert set(n_measured_obs) > {75}
@@ -471,8 +483,8 @@ def test_the_builder_refuses_cell_counts_that_exceed_int64(
         built(live)
 
 
-def test_each_organism_has_its_presence_file(live: dict[str, Path]) -> None:
-    """A mouse store has another `var`, and its positions are in that `var`."""
+def test_each_organism_has_its_presence_store(live: dict[str, Path]) -> None:
+    """A mouse store has another `var`, and the mouse presence store has those genes."""
     mouse_ids = [f"ENSMUSG{j:011d}" for j in range(7)]
     adata = make_store(
         "ds-m", 5, mouse_ids[2:5], ["lung"], ["normal"], 31, var_ids=mouse_ids
@@ -495,19 +507,16 @@ def test_each_organism_has_its_presence_file(live: dict[str, Path]) -> None:
         "homo_sapiens": "GENCODE v48",
         "mus_musculus": "GENCODE M37",
     }
-    mouse = pd.read_parquet(directory / "presence" / "mus_musculus.parquet")
-    assert list(mouse["dataset_id"]) == ["ds-m"]
-    assert list(mouse["measured"][0]) == [2, 3, 4]
-    human = pd.read_parquet(directory / "presence" / "homo_sapiens.parquet")
-    assert list(human["dataset_id"]) == list(STORES)
-    # The aggregates hold the genes of each organism, from the stores of that organism.
-    table = pd.read_parquet(directory / "aggregates" / "var.parquet")
-    assert list(table["organism"]) == ["homo_sapiens"] * 20 + ["mus_musculus"] * 7
-    genes = table[table["organism"] == "mus_musculus"]
-    assert list(genes["feature_id"]) == mouse_ids
-    assert list(genes["nnz"]) == list(np.count_nonzero(X(adata).toarray(), axis=0))
-    assert list(genes["n_measured_obs"]) == [0, 0, 5, 5, 5, 0, 0]
-    assert list(table["feature_id"][:20]) == REFERENCE_IDS
+    mouse = presence_store(directory, "mus_musculus")
+    assert list(mouse.obs_names) == ["ds-m"]
+    assert list(np.flatnonzero(np.asarray(mouse.X)[0])) == [2, 3, 4]
+    # The totals hold the genes of each organism, from the stores of that organism.
+    assert list(mouse.var_names) == mouse_ids
+    assert list(mouse.var["nnz"]) == list(np.count_nonzero(X(adata).toarray(), axis=0))
+    assert list(mouse.var["n_measured_obs"]) == [0, 0, 5, 5, 5, 0, 0]
+    human = presence_store(directory, "homo_sapiens")
+    assert list(human.obs_names) == list(STORES)
+    assert list(human.var_names) == REFERENCE_IDS
     census = census2_sdk.open_census([directory / release.MANIFEST_NAME])
     assert census.count_cells("mus_musculus") == 5
     assert census.count_cells("homo_sapiens") == 75
@@ -540,11 +549,7 @@ def test_a_later_write_does_not_change_the_release(live: dict[str, Path]) -> Non
         (
             Path,
             "replace",
-            [
-                release.CATALOG_NAME,
-                "presence/homo_sapiens.parquet",
-                "aggregates/var.parquet",
-            ],
+            [release.CATALOG_NAME, "presence/homo_sapiens.zarr/zarr.json"],
         ),
     ],
 )
@@ -555,7 +560,12 @@ def test_a_stopped_build_leaves_no_manifest(
     step: str,
     written: list[str],
 ) -> None:
+    original = getattr(owner, step)
+
     def stop(*args: Any) -> Any:
+        # zarr also renames the files that it writes. Stop at the manifest only.
+        if owner is Path and Path(args[1]).name != release.MANIFEST_NAME:
+            return original(*args)
         raise RuntimeError("stop")
 
     with monkeypatch.context() as patch:

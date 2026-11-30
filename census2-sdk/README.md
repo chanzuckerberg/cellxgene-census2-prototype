@@ -55,20 +55,21 @@ python census2-sdk/tools/build_release.py catalog.parquet releases/ 2026-09-01
 ```text
 releases/2026-09-01/
 ├── catalog.parquet               the live catalog content, unchanged
-├── presence/<organism>.parquet   dataset_id, dataset_version_id, measured
-├── aggregates/var.parquet        organism, feature_id, nnz, n_measured_obs
+├── presence/<organism>.zarr      one AnnData-Zarr store for each organism
 └── manifest.json                 the last write
 ```
 
 - `catalog.parquet` is the content that the builder read. The snapshot keeps the `store_uri`
   column, so a release query opens the stores at the same locations.
-- Each presence file has one row for each store of the organism. `measured` lists the positions in
-  `var` of the genes that the dataset measured.
-- `aggregates/var.parquet` has one row for each gene of each organism. `nnz` is the number of
-  cells with a nonzero count of the gene. `n_measured_obs` is the number of cells of the datasets
-  that measured the gene. For `nnz`, the builder adds the per-gene nnz files that the ingest task
-  writes next to the stores (design 3.4). A store without its file stops the build.
-- `manifest.json` pins the snapshot, the presence files, the aggregates, and the
+- Each presence store is an AnnData, and `anndata.read_zarr` opens it. `obs` has one row for each
+  store of the organism, with the `dataset_id` as the index and the `dataset_version_id` as a
+  column. `var` has one row for each gene, with the `feature_id` as the index. `X` is a dense
+  boolean matrix, and a value is True when the dataset measured the gene.
+- The `var` of a presence store has two columns. `nnz` is the number of cells with a nonzero count
+  of the gene. `n_measured_obs` is the number of cells of the datasets that measured the gene. For
+  `nnz`, the builder adds the per-gene nnz files that the ingest task writes next to the stores
+  (design 3.4). A store without its file stops the build.
+- `manifest.json` pins the snapshot, each file of the presence stores, and the
   `dataset_version_id` of each store. The section "Query a release" lists its fields.
 
 The caller gives the name of the release. The builder writes the manifest last, so a directory with
@@ -81,11 +82,12 @@ A release holds one gene reference version for each organism (design 1.5). The b
 catalog in which the rows of one organism record two versions, or in which a row records none.
 `open_census` applies the same rule to the snapshot of a release.
 
-The builder adds the nnz arrays by position, and the presence files hold positions. A position
-names one gene in each store only when the stores hold the same genes in the same order. Thus the
-builder compares the ordered gene identifiers of each store with those of the first store of the
-organism. It stops at a store that differs. For this check, the builder reads the index of `var`
-of each store, which is one string for each gene (78,894 for a human store).
+The builder adds the nnz arrays by position, and a column of `X` is one position in the `var` of
+each store. A position names one gene in each store only when the stores hold the same genes in
+the same order. Thus the builder compares the ordered gene identifiers of each store with those of
+the first store of the organism. It stops at a store that differs. For this check, the builder
+reads the index of `var` of each store, which is one string for each gene (78,894 for a human
+store).
 
 The builder checks each nnz file before it adds the array. The array must be `int64` with one value
 for each gene of `var`. A gene that the dataset did not measure must have zero, and no value can be

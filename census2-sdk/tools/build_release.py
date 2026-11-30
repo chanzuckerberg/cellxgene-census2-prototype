@@ -9,36 +9,37 @@ publishes one (design 3.3). This script is the prototype stand-in for that build
 The builder writes the directory `<releases>/<name>/`, on the local file system:
 
     catalog.parquet               the live catalog content, unchanged
-    presence/<organism>.parquet   dataset_id, dataset_version_id, measured
-    aggregates/var.parquet        organism, feature_id, nnz, n_measured_obs
+    presence/<organism>.zarr      one AnnData-Zarr store for each organism
     manifest.json                 the last write
 
 The builder reads the live catalog one time and writes that content unchanged. It
 derives each other file from the same content. The live catalog and the stores can be
 remote. A remote location needs the `s3` extra and credentials in the environment.
 
-Each presence file has one row for each store of the organism. `measured` lists the
-positions in `var` of the genes that the dataset measured, from the `measured` column
-of the store's `var`. The builder reads `var` and no expression data.
+Each presence store is an AnnData that `anndata.read_zarr` opens. `obs` has one row
+for each store of the organism: the index is the `dataset_id`, and the one column is
+the `dataset_version_id`. `var` has one row for each gene of the organism, and the
+index is the `feature_id`. `X` is a dense boolean matrix. A value is True when the
+dataset measured the gene, from the `measured` column of the store's `var`. The
+builder reads `var` and no expression data.
 
-A position has one meaning in each store of an organism only when the stores hold the
-same genes in the same order. Thus the builder compares the ordered gene identifiers
-of each store with those of the first store of the organism. It stops at a store that
-differs. For this check, the builder reads the index of `var` of each store, which is
-one string for each gene (78,894 for a human store). It reads the index in the same
-open that reads `measured`.
+`var` has two columns. `nnz` is the number of cells with a nonzero count of the gene.
+The builder adds the per-gene nnz files that the writer makes next to the stores
+(design 3.4). `n_measured_obs` is the number of cells of the datasets that measured
+the gene. A store without its file stops the build.
 
-`aggregates/var.parquet` has one row for each gene of each organism. `nnz` is the
-number of cells with a nonzero count of the gene. The builder adds the per-gene nnz
-files that the writer makes next to the stores (design 3.4). `n_measured_obs` is the
-number of cells of the datasets that measured the gene. The builder adds the arrays by
-position, which the check of the gene identifiers makes valid. A store without its
-file stops the build.
+A column of `X` names one gene in each store only when the stores hold the same genes
+in the same order. The builder also adds the nnz arrays by position. Thus the builder
+compares the ordered gene identifiers of each store with those of the first store of
+the organism. It stops at a store that differs. For this check, the builder reads the
+index of `var` of each store, which is one string for each gene (78,894 for a human
+store). It reads the index in the same open that reads `measured`.
 
 The builder writes `manifest.json` last, so a directory with a manifest is a complete
 release. `census2_sdk.release` defines the manifest. Each release is a new directory,
 and the builder refuses a directory that exists. A build that stopped leaves a
-directory without a manifest. Remove that directory before the next build.
+directory without a manifest. Remove that directory before the next build. A presence
+store is many files, and the manifest holds the SHA-256 of each of them.
 
 This version makes no dictionary file, no check of a store against its inventory, and
 no entry in the release index. The live catalog has no dictionary, and a store has no
@@ -53,18 +54,16 @@ import pathlib
 import posixpath
 import sys
 
+import anndata
 import census2_dataset_writer
 import numpy as np
 import pandas as pd
-import pyarrow as pa  # type: ignore[import-untyped]  # pyarrow has no types
-import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import zarr
 from anndata.io import read_elem
 
 from census2_sdk import catalog, release
 
 MEASURED = census2_dataset_writer.MEASURED_COLUMN
-AGGREGATES = "aggregates/var.parquet"
 
 
 def _require_name(value: str, kind: str) -> None:
@@ -81,10 +80,24 @@ def _write(directory: pathlib.Path, path: str, data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _parquet(table: pa.Table) -> bytes:
-    content = io.BytesIO()
-    pq.write_table(table, content)
-    return content.getvalue()
+def _write_store(
+    directory: pathlib.Path, path: str, adata: anndata.AnnData
+) -> dict[str, str]:
+    """Write one AnnData-Zarr store of the release.
+
+    Return the SHA-256 of each file of the store for the manifest, by its path in
+    the release directory.
+    """
+    target = directory / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    adata.write_zarr(target)
+    return {
+        file.relative_to(directory).as_posix(): hashlib.sha256(
+            file.read_bytes()
+        ).hexdigest()
+        for file in sorted(target.rglob("*"))
+        if file.is_file()
+    }
 
 
 def reference_versions(frame: pd.DataFrame) -> dict[str, str]:
@@ -148,25 +161,6 @@ def organism_var(
     return feature_ids, measured
 
 
-def presence(rows: pd.DataFrame, measured: list[np.ndarray]) -> pa.Table:
-    """The presence table of one organism: the measured genes of each store.
-
-    `measured` holds the flags of each row of `rows`, from `organism_var`. The
-    stores hold the same genes in the same order, so a position names one gene in
-    each store.
-    """
-    positions = [np.flatnonzero(flags) for flags in measured]
-    return pa.table(
-        {
-            "dataset_id": pa.array(rows["dataset_id"].astype(str), type=pa.string()),
-            "dataset_version_id": pa.array(
-                rows["dataset_version_id"].astype(str), type=pa.string()
-            ),
-            "measured": pa.array(positions, type=pa.list_(pa.int32())),
-        }
-    )
-
-
 def gene_nnz(
     store_uri: str, dataset_version_id: str, measured: np.ndarray, n_obs: int
 ) -> np.ndarray:
@@ -200,18 +194,20 @@ def gene_nnz(
     return nnz
 
 
-def aggregates(
+def presence_store(
     organism: str,
     rows: pd.DataFrame,
     feature_ids: np.ndarray,
     measured: list[np.ndarray],
-) -> pa.Table:
-    """The per-gene aggregates of one organism, one row for each gene of `var`.
+) -> anndata.AnnData:
+    """The presence store of one organism: a row for each store, a column for each gene.
 
-    `nnz` is the sum of the per-gene nnz files of the stores. `n_measured_obs` is the
-    sum of `n_obs` over the datasets that measured the gene. `feature_ids` and
-    `measured` come from `organism_var`, and `measured` holds the flags of each row
-    of `rows`.
+    `X` is True where the dataset measured the gene. `var` holds two totals. `nnz` is
+    the sum of the per-gene nnz files of the stores. `n_measured_obs` is the sum of
+    `n_obs` over the datasets that measured the gene. `feature_ids` and `measured`
+    come from `organism_var`, and `measured` holds the flags of each row of `rows`.
+    The stores hold the same genes in the same order, so a column names one gene in
+    each store.
     """
     # Each sum is at most the cells of the organism, so this limit excludes an overflow.
     if sum(int(n) for n in rows["n_obs"]) > np.iinfo(np.int64).max:
@@ -227,14 +223,15 @@ def aggregates(
     ):
         nnz += gene_nnz(str(uri), str(version_id), flags, int(n_obs))
         n_measured_obs += flags * int(n_obs)
-    return pa.table(
-        {
-            "organism": pa.array([organism] * len(feature_ids), type=pa.string()),
-            "feature_id": pa.array(feature_ids.tolist(), type=pa.string()),
-            "nnz": pa.array(nnz, type=pa.int64()),
-            "n_measured_obs": pa.array(n_measured_obs, type=pa.int64()),
-        }
+    obs = pd.DataFrame(
+        {"dataset_version_id": rows["dataset_version_id"].astype(str).to_numpy()},
+        index=pd.Index(rows["dataset_id"].astype(str), name="dataset_id"),
     )
+    var = pd.DataFrame(
+        {"nnz": nnz, "n_measured_obs": n_measured_obs},
+        index=pd.Index(feature_ids, name="feature_id"),
+    )
+    return anndata.AnnData(X=np.stack(measured), obs=obs, var=var)
 
 
 def build(
@@ -243,7 +240,7 @@ def build(
     """Write the release `name` of the live catalog under `releases`.
 
     Return the manifest. The steps follow design 3.3: the catalog snapshot, the
-    presence file and the aggregates of each organism, and then the manifest.
+    presence store of each organism, and then the manifest.
     """
     _require_name(name, "release name")
     directory = pathlib.Path(releases) / name
@@ -257,7 +254,7 @@ def build(
         raise ValueError(f"{live_catalog}: the live catalog has no rows")
     unnamed = int(frame["organism"].isna().sum())
     if unnamed:
-        # A group step drops these rows, and the presence files then lack their stores.
+        # A group step drops these rows, and the presence stores then lack their rows.
         raise ValueError(f"{live_catalog}: {unnamed} rows record no organism")
     repeated = sorted(
         {str(d) for d in frame["dataset_id"][frame["dataset_id"].duplicated()]}
@@ -273,16 +270,11 @@ def build(
     directory.mkdir(parents=True)
     files = {release.CATALOG_NAME: _write(directory, release.CATALOG_NAME, content)}
     bucket_clients = catalog.clients(frame["store_uri"].astype(str))
-    tables = []
     for organism, rows in frame.groupby("organism", sort=True):
         uris = [str(uri) for uri in rows["store_uri"]]
         feature_ids, measured = organism_var(str(organism), uris, bucket_clients)
-        path = f"presence/{organism}.parquet"
-        files[path] = _write(directory, path, _parquet(presence(rows, measured)))
-        tables.append(aggregates(str(organism), rows, feature_ids, measured))
-    files[AGGREGATES] = _write(
-        directory, AGGREGATES, _parquet(pa.concat_tables(tables))
-    )
+        store = presence_store(str(organism), rows, feature_ids, measured)
+        files |= _write_store(directory, f"presence/{organism}.zarr", store)
 
     manifest = release.validate_manifest(
         {

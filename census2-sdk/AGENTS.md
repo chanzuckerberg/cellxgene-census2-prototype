@@ -51,7 +51,7 @@ per-gene nnz file. The SDK and the writer do not import each other, and neither 
 builder.
 
 The snapshot is the content that the builder read with `catalog.read`, and not a frame that pandas
-writes again. Thus the snapshot equals the live catalog, and the presence files and the manifest
+writes again. Thus the snapshot equals the live catalog, and the presence stores and the manifest
 come from the same catalog version. The builder writes the manifest last, under another name, and
 then renames it. Thus `manifest.json` is complete when it exists. A build that stops leaves a
 directory without a manifest, which `open_census` does not open. The builder refuses a directory
@@ -64,9 +64,13 @@ The manifest pins the identity of each store. It records no `writer_version` and
 of a store, because no store and no catalog row records either value. A store that changes at its
 location after the build changes the result of a release query.
 
-The builder makes one presence file for each organism, and one set of aggregate rows. The catalog
-also holds the `spatial` column, and the builder does not use it. Thus the file and the rows of an
-organism cover its spatial and its non-spatial stores.
+The builder makes one presence store for each organism, and the `var` of that store holds the gene
+totals. The catalog also holds the `spatial` column, and the builder does not use it. Thus the
+presence store of an organism covers its spatial and its non-spatial stores.
+
+A presence store is an AnnData-Zarr store, so it is many files. The manifest lists the SHA-256 of
+each file. `X` is a dense boolean matrix, because about half of the values of the human datasets
+are True, and a sparse matrix is then larger.
 
 The builder adds the nnz arrays of an organism by position and reads the `feature_id` values from
 the first store. One gene reference version does not prove that the stores hold their genes in one
