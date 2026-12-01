@@ -10,12 +10,16 @@ on:
       # The catalog builder reads the summary record that the writer defines.
       - "census2-dataset-writer/**"
       - ".github/workflows/census2-sdk.yml"
+      # The lint job reads the rule that this file adds.
+      - "ruff.toml"
   pull_request:
     paths:
       - "census2-sdk/**"
       # The catalog builder reads the summary record that the writer defines.
       - "census2-dataset-writer/**"
       - ".github/workflows/census2-sdk.yml"
+      # The lint job reads the rule that this file adds.
+      - "ruff.toml"
 
 permissions:
   contents: read
