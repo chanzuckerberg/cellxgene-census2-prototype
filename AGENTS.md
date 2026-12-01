@@ -58,6 +58,15 @@ run mypy from the package directory: from anywhere else it finds no configuratio
 drops `strict`. It also needs an environment where the package's dependencies are installed, so it
 cannot run isolated the way `pipx run ruff` does.
 
+**Local hooks run these checks before a commit.** `.pre-commit-config.yaml` holds four hooks for
+`prek` or `pre-commit`. Install them with `prek install` or `pre-commit install`. Two hooks run
+`pipx run ruff check --fix .` and `pipx run ruff format .` on each commit, with the same unpinned
+release as CI. CI runs the forms of these commands that do not change files. Two hooks run mypy
+from a package directory when a commit adds or changes a file of that package. The SDK hook also
+runs for a change in `census2-dataset-writer`, because the SDK tools import it. The mypy hooks need
+the environment of the package, as the paragraph above describes. A commit that only deletes files
+does not start the mypy hooks, and CI checks that commit.
+
 ## Documentation policy
 
 This policy applies to all project documentation: markdown files, docstrings, and code comments.
