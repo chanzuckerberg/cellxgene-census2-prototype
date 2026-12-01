@@ -1,0 +1,9 @@
+# The ruff defaults, and one more rule. See AGENTS.md, "Python style".
+[lint]
+# An annotation names a type and not `Any`. Where a value has no narrower type,
+# the annotation keeps `Any` with a `noqa` comment that gives the reason.
+extend-select = ["ANN401"]
+
+[lint.per-file-ignores]
+# A test can use `Any` for a stand-in or a pass-through argument.
+"**/tests/**" = ["ANN401"]

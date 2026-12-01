@@ -30,7 +30,7 @@ pipx run ruff check .           # then work through what is left, by hand
 ```
 
 `pipx run` takes the current ruff release, and we take its default rules and its default width.
-There is no ruff configuration file, and nothing pins a version. This suits a small codebase at the
+The root `ruff.toml` adds one rule to them (see below), and nothing pins a version. This suits a small codebase at the
 start of a project: the defaults cost us no decisions, and a release that moves them costs little
 to absorb. CI runs these same unpinned commands, so a runner and a workstation cannot disagree. The
 cost is that a ruff release can fail a commit that changed nothing, and the fix is to run the
@@ -38,7 +38,12 @@ commands again and commit the result.
 
 Every Python file carries a `.py` extension, the Nextflow module binaries included. Ruff finds
 files by extension, so a script without one is skipped without a word. That is also what keeps a
-configuration file unnecessary today.
+list of files out of the configuration.
+
+**An annotation names a type and not `Any`.** The root `ruff.toml` selects the rule ANN401, and the
+SDK settings extend that file. A reader of a signature then sees what a function takes and returns.
+Where a value has no narrower type, the annotation keeps `Any` with a `noqa: ANN401` comment that
+gives the reason. The tests are exempt.
 
 `ruff format` also reformats the Python blocks inside the markdown files, so expect `README.md` to
 appear in the diff.
