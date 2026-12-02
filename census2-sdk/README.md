@@ -55,7 +55,7 @@ python census2-sdk/tools/build_release.py catalog.parquet releases/ 2026-09-01
 ```text
 releases/2026-09-01/
 ├── catalog.parquet               the live catalog content, unchanged
-├── presence/<organism>.zarr      one AnnData-Zarr store for each organism
+├── census/<organism>.zarr        one AnnData-Zarr store for each organism
 └── manifest.json                 the last write
 ```
 

@@ -344,7 +344,7 @@ def test_the_snapshot_is_the_live_catalog_content(live: dict[str, Path]) -> None
         p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file()
     }
     # The other files are those of the one presence store.
-    store = "presence/homo_sapiens.zarr/"
+    store = release.store_name("homo_sapiens") + "/"
     assert {f for f in files if not f.startswith(store)} == {
         release.CATALOG_NAME,
         release.MANIFEST_NAME,
@@ -373,7 +373,7 @@ def test_the_manifest_pins_the_stores_and_the_files(live: dict[str, Path]) -> No
 
 def presence_store(directory: Path, organism: str) -> anndata.AnnData:
     """The presence store of one organism, as a plain anndata read gives it."""
-    return anndata.read_zarr(directory / "presence" / f"{organism}.zarr")
+    return anndata.read_zarr(directory / release.store_name(organism))
 
 
 def test_the_presence_store_holds_the_measured_genes(live: dict[str, Path]) -> None:
@@ -549,7 +549,7 @@ def test_a_later_write_does_not_change_the_release(live: dict[str, Path]) -> Non
         (
             Path,
             "replace",
-            [release.CATALOG_NAME, "presence/homo_sapiens.zarr/zarr.json"],
+            [release.CATALOG_NAME, "census/homo_sapiens.zarr/zarr.json"],
         ),
     ],
 )

@@ -37,6 +37,8 @@ from census2_sdk import catalog
 MANIFEST_VERSION = 1
 MANIFEST_NAME = "manifest.json"
 CATALOG_NAME = "catalog.parquet"
+# The directory of the release that holds one AnnData-Zarr store for each organism.
+STORE_DIRECTORY = "census"
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -68,6 +70,11 @@ class ReleaseError(ValueError):
     The manifest is malformed, or the catalog snapshot is absent or differs from the
     manifest.
     """
+
+
+def store_name(organism: str) -> str:
+    """The path of the store of `organism` in the release directory."""
+    return f"{STORE_DIRECTORY}/{organism}.zarr"
 
 
 def _name(value: object) -> bool:

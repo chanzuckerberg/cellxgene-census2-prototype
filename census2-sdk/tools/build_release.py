@@ -9,7 +9,7 @@ publishes one (design 3.3). This script is the prototype stand-in for that build
 The builder writes the directory `<releases>/<name>/`, on the local file system:
 
     catalog.parquet               the live catalog content, unchanged
-    presence/<organism>.zarr      one AnnData-Zarr store for each organism
+    census/<organism>.zarr        one AnnData-Zarr store for each organism
     manifest.json                 the last write
 
 The builder reads the live catalog one time and writes that content unchanged. It
@@ -274,7 +274,7 @@ def build(
         uris = [str(uri) for uri in rows["store_uri"]]
         feature_ids, measured = organism_var(str(organism), uris, bucket_clients)
         store = presence_store(str(organism), rows, feature_ids, measured)
-        files |= _write_store(directory, f"presence/{organism}.zarr", store)
+        files |= _write_store(directory, release.store_name(str(organism)), store)
 
     manifest = release.validate_manifest(
         {
