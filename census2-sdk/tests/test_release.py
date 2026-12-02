@@ -2,13 +2,13 @@
 
 No network, no AWS. The fixture writes three small stores and their live catalog, as
 `test_sdk` does, and the per-gene nnz file next to each store, as the ingest task
-does. The tests of the manifest make a release directory by hand: a copy of
-the catalog and a manifest. Thus they do not depend on the release builder. The tests
+does. The tests of the manifest make a release directory by hand: the store of each
+organism with the catalog rows only, and a manifest. They use the functions of the
+release builder that make and write the catalog parts, and not its `build`. The tests
 of the release builder run `tools/build_release.py` on the fixture.
 """
 
 import hashlib
-import io
 import json
 import shutil
 from pathlib import Path
@@ -21,6 +21,8 @@ import census2_dataset_writer
 import numpy as np
 import pandas as pd
 import pytest
+import zarr
+from anndata.io import write_elem
 from test_sdk import (
     REFERENCE_IDS,
     STORES,
@@ -62,17 +64,31 @@ def live(tmp_path: Path) -> dict[str, Path]:
     return {"prefix": prefix, "catalog": tmp_path / "current.parquet"}
 
 
-def good_manifest(snapshot: Path) -> dict[str, Any]:
-    """The manifest of a release whose catalog snapshot is the file `snapshot`."""
-    rows = catalog.load(snapshot)
+def write_stores(
+    directory: Path, frame: pd.DataFrame, counts: pd.DataFrame | None
+) -> dict[str, str]:
+    """Write the store of each organism of `frame`, with the catalog parts only.
+
+    Return the SHA-256 of each file, as the manifest holds them.
+    """
+    files: dict[str, str] = {}
+    for organism, rows in frame.groupby("organism", sort=True):
+        obs, sets, uns = build_release.catalog_parts(rows, counts)
+        store = anndata.AnnData(obs=obs, uns=uns)
+        store.obsm[release.VALUE_SETS] = sets
+        name = release.store_name(str(organism))
+        files |= build_release._write_store(directory, name, store)
+    return files
+
+
+def good_manifest(frame: pd.DataFrame, files: dict[str, str]) -> dict[str, Any]:
+    """The manifest of a release with the rows of `frame` and the files `files`."""
     return {
         "version": release.MANIFEST_VERSION,
         "release": NAME,
         "gene_reference_version": {"homo_sapiens": "GENCODE v48"},
-        "stores": [{"dataset_version_id": v} for v in rows["dataset_version_id"]],
-        "files": {
-            release.CATALOG_NAME: hashlib.sha256(snapshot.read_bytes()).hexdigest()
-        },
+        "stores": [{"dataset_version_id": v} for v in frame["dataset_version_id"]],
+        "files": files,
     }
 
 
@@ -82,12 +98,17 @@ def make_release(live: dict[str, Path], **changes: Any) -> Path:
     `changes` replaces fields of the manifest, so that a test can write a malformed one.
     """
     directory = live["catalog"].parent / "releases" / NAME
-    directory.mkdir(parents=True)
-    snapshot = directory / release.CATALOG_NAME
-    shutil.copy(live["catalog"], snapshot)
+    frame = catalog.load(live["catalog"])
+    files = write_stores(directory, frame, catalog.load_counts(live["catalog"]))
     manifest = directory / release.MANIFEST_NAME
-    manifest.write_text(json.dumps(good_manifest(snapshot) | changes))
+    manifest.write_text(json.dumps(good_manifest(frame, files) | changes))
     return manifest
+
+
+def row_file(manifest: Path) -> str:
+    """One file of the release that holds an `obs` array, as a path in the release."""
+    files = json.loads(manifest.read_text())["files"]
+    return next(str(n) for n in files if "/obs/" in n and not n.endswith("zarr.json"))
 
 
 def test_a_manifest_gives_the_results_of_the_live_catalog(
@@ -146,23 +167,23 @@ def test_a_release_in_two_sources_is_refused(live: dict[str, Path]) -> None:
 
 
 def test_validate_manifest_returns_a_good_manifest(live: dict[str, Path]) -> None:
-    manifest = good_manifest(live["catalog"])
+    manifest = good_manifest(catalog.load(live["catalog"]), {})
     assert release.validate_manifest(manifest) == manifest
 
 
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
-        ({"version": 2}, "version 2"),
-        ({"version": "1"}, "version '1'"),
+        ({"version": 1}, "version 1"),
+        ({"version": "2"}, "version '2'"),
         ({"version": True}, "version True"),
         ({"release": ""}, "release"),
         ({"gene_reference_version": {"homo_sapiens": 48}}, "gene_reference_version"),
         ({"stores": {"dataset_version_id": "v-ds-a"}}, "stores"),
         ({"stores": [{"dataset_version_id": "v-ds-a", "n": 1}]}, "stores"),
         ({"stores": ["v-ds-a"]}, "stores"),
-        ({"files": {release.CATALOG_NAME: "abc"}}, "SHA-256"),
-        ({"files": {}}, f"no {release.CATALOG_NAME}"),
+        ({"files": {"census/homo_sapiens.zarr/zarr.json": "abc"}}, "SHA-256"),
+        ({"files": {}}, r"pins the stores \[\]"),
         ({"writer_version": 1}, r"unknown \['writer_version'\]"),
     ],
 )
@@ -185,69 +206,120 @@ def test_a_source_that_is_no_catalog_and_no_manifest_is_refused(
         census2_sdk.open_census([source])
 
 
-def test_a_release_without_its_snapshot_is_refused(live: dict[str, Path]) -> None:
+def test_a_release_without_a_file_of_a_store_is_refused(live: dict[str, Path]) -> None:
     manifest = make_release(live)
-    (manifest.parent / release.CATALOG_NAME).unlink()
-    with pytest.raises(release.ReleaseError, match="holds no catalog.parquet") as error:
+    name = row_file(manifest)
+    (manifest.parent / name).unlink()
+    with pytest.raises(release.ReleaseError, match="lacks a file") as error:
         census2_sdk.open_census([manifest])
     assert str(manifest) in str(error.value)
+    assert Path(name).parts[-3] in str(error.value)
 
 
-def test_a_changed_snapshot_is_refused(live: dict[str, Path], tmp_path: Path) -> None:
+def test_a_changed_file_of_a_store_is_refused(live: dict[str, Path]) -> None:
     manifest = make_release(live)
-    # The catalog builder writes a catalog of one other store over the snapshot.
-    lab = tmp_path / "lab"
-    lab.mkdir()
-    adata = make_store("ds-lab", 8, REFERENCE_IDS[:6], ["lung"], ["normal"], 21)
-    shutil.copy(
-        one_store_catalog(lab, adata, "ds-lab"), manifest.parent / release.CATALOG_NAME
-    )
-    with pytest.raises(release.ReleaseError, match="SHA-256") as error:
+    name = row_file(manifest)
+    (manifest.parent / name).write_bytes(b"other content")
+    with pytest.raises(release.ReleaseError, match=f"{name} has the SHA-256") as error:
         census2_sdk.open_census([manifest])
     assert str(manifest) in str(error.value)
-
-
-def parquet(frame: pd.DataFrame) -> bytes:
-    content = io.BytesIO()
-    frame.to_parquet(content)
-    return content.getvalue()
 
 
 @pytest.mark.parametrize(
-    "content", [b"PAR1 and no table", parquet(pd.DataFrame({"n_obs": [1]}))]
+    "fault",
+    [
+        "no json",
+        "no group",
+        "no consolidated metadata",
+        "no column",
+        "no labels",
+        "obs is an array",
+    ],
 )
-def test_a_pinned_snapshot_that_is_no_catalog_is_refused(
-    live: dict[str, Path], content: bytes
+def test_a_pinned_store_that_holds_no_catalog_rows_is_refused(
+    live: dict[str, Path], fault: str
 ) -> None:
-    """The manifest pins the content, so the digest is right and the content is not."""
-    manifest = make_release(live)
-    (manifest.parent / release.CATALOG_NAME).write_bytes(content)
-    fields = json.loads(manifest.read_text())
-    fields["files"][release.CATALOG_NAME] = hashlib.sha256(content).hexdigest()
-    manifest.write_text(json.dumps(fields))
-    with pytest.raises(release.ReleaseError, match="is not a catalog") as error:
+    """The manifest pins the content, so each digest is right and the content is not."""
+    directory = live["catalog"].parent / "releases" / NAME
+    frame = catalog.load(live["catalog"])
+    rows = frame.drop(columns="dataset_version_id") if fault == "no column" else frame
+    files = write_stores(directory, rows, None)
+    store = directory / release.store_name("homo_sapiens")
+    root = json.loads((store / "zarr.json").read_text())
+    content = {
+        "no json": b"no json",
+        "no group": b"{}",
+        "no consolidated metadata": json.dumps(
+            {k: v for k, v in root.items() if k != "consolidated_metadata"}
+        ).encode(),
+    }.get(fault)
+    if content is not None:
+        (store / "zarr.json").write_bytes(content)
+        name = release.store_name("homo_sapiens") + "/zarr.json"
+        files[name] = hashlib.sha256(content).hexdigest()
+    if fault == "no labels":
+        # The manifest of a store without this array pins no file of the array.
+        files = {n: d for n, d in files.items() if release.VALUE_SET_LABELS not in n}
+    if fault == "obs is an array":
+        group = zarr.open_group(store, mode="r+", use_consolidated=False)
+        del group["obs"]
+        write_elem(group, "obs", np.arange(len(frame)))
+        zarr.consolidate_metadata(store)
+        files = {
+            p.relative_to(directory).as_posix(): hashlib.sha256(
+                p.read_bytes()
+            ).hexdigest()
+            for p in store.rglob("*")
+            if p.is_file()
+        }
+    manifest = directory / release.MANIFEST_NAME
+    manifest.write_text(json.dumps(good_manifest(frame, files)))
+    with pytest.raises(
+        release.ReleaseError, match="does not hold the catalog"
+    ) as error:
         census2_sdk.open_census([manifest])
     assert str(manifest) in str(error.value)
 
 
 @pytest.mark.parametrize(
-    "versions",
+    ("versions", "message"),
     [
         # No entry for the organism, one more organism, and another version.
-        {},
-        {"homo_sapiens": "GENCODE v48", "mus_musculus": "GENCODE M37"},
-        {"homo_sapiens": "GENCODE v47"},
+        ({}, "pins the stores"),
+        (
+            {"homo_sapiens": "GENCODE v48", "mus_musculus": "GENCODE M37"},
+            "pins the stores",
+        ),
+        ({"homo_sapiens": "GENCODE v47"}, "record the gene reference versions"),
     ],
 )
 def test_a_manifest_with_other_reference_versions_is_refused(
-    live: dict[str, Path], versions: dict[str, str]
+    live: dict[str, Path], versions: dict[str, str], message: str
 ) -> None:
-    """The rows of the snapshot record `GENCODE v48` for `homo_sapiens`."""
+    """The release holds the store of `homo_sapiens`, whose rows record `GENCODE v48`."""
     manifest = make_release(live, gene_reference_version=versions)
-    with pytest.raises(release.ReleaseError, match="gene reference versions") as error:
+    with pytest.raises(release.ReleaseError, match=message) as error:
         census2_sdk.open_census([manifest])
     assert str(manifest) in str(error.value)
-    assert "GENCODE v48" in str(error.value)
+    assert "homo_sapiens" in str(error.value)
+
+
+def test_a_store_with_the_rows_of_another_organism_is_refused(
+    live: dict[str, Path],
+) -> None:
+    directory = live["catalog"].parent / "releases" / NAME
+    frame = catalog.load(live["catalog"])
+    files = write_stores(directory, frame, None)
+    mouse = directory / release.store_name("mus_musculus")
+    (directory / release.store_name("homo_sapiens")).rename(mouse)
+    files = {n.replace("homo_sapiens", "mus_musculus"): d for n, d in files.items()}
+    fields = good_manifest(frame, files)
+    fields["gene_reference_version"] = {"mus_musculus": "GENCODE v48"}
+    manifest = directory / release.MANIFEST_NAME
+    manifest.write_text(json.dumps(fields))
+    with pytest.raises(release.ReleaseError, match="another organism") as error:
+        census2_sdk.open_census([manifest])
+    assert str(manifest) in str(error.value)
 
 
 def test_a_row_without_a_reference_version_is_refused_on_both_sides(
@@ -280,17 +352,7 @@ def test_a_version_that_is_no_string_is_compared_as_a_string(
     assert census.count_cells("homo_sapiens") == 75
 
 
-def test_a_version_that_is_a_list_is_refused(live: dict[str, Path]) -> None:
-    frame = pd.read_parquet(live["catalog"])
-    frame["gene_reference_version"] = [["GENCODE v48"]] * len(frame)
-    frame.to_parquet(live["catalog"])
-    manifest = make_release(live)
-    with pytest.raises(release.ReleaseError, match="gene reference versions") as error:
-        census2_sdk.open_census([manifest])
-    assert str(manifest) in str(error.value)
-
-
-def test_a_snapshot_with_other_stores_is_refused(live: dict[str, Path]) -> None:
+def test_a_release_with_other_stores_is_refused(live: dict[str, Path]) -> None:
     manifest = make_release(live, stores=[{"dataset_version_id": "v-ds-a"}])
     with pytest.raises(release.ReleaseError, match="not the stores") as error:
         census2_sdk.open_census([manifest])
@@ -336,27 +398,140 @@ def built(live: dict[str, Path]) -> Path:
     return releases / NAME
 
 
-def test_the_snapshot_is_the_live_catalog_content(live: dict[str, Path]) -> None:
+def test_the_release_holds_the_stores_and_the_manifest(live: dict[str, Path]) -> None:
     directory = built(live)
-    snapshot = (directory / release.CATALOG_NAME).read_bytes()
-    assert snapshot == live["catalog"].read_bytes()
     files = {
         p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file()
     }
-    # The other files are those of the one store.
+    # The other files are those of the one store, and no file is a Parquet catalog.
     store = release.store_name("homo_sapiens") + "/"
-    assert {f for f in files if not f.startswith(store)} == {
-        release.CATALOG_NAME,
-        release.MANIFEST_NAME,
-    }
+    assert {f for f in files if not f.startswith(store)} == {release.MANIFEST_NAME}
     assert store + "zarr.json" in files
+
+
+def plain(frame: pd.DataFrame) -> dict[str, list[Any]]:
+    """The values of a frame as plain Python values, so that two reads compare.
+
+    A value that a row does not record is None, and a value set is a sorted list.
+    """
+
+    def value(cell: Any) -> Any:
+        if catalog.unrecorded(cell):
+            return None
+        if np.ndim(cell):
+            return sorted(str(v) for v in cell)
+        return cell.item() if isinstance(cell, np.generic) else cell
+
+    return {str(c): [value(v) for v in frame[c]] for c in sorted(frame.columns)}
+
+
+def test_a_release_gives_the_rows_and_the_counts_of_the_live_catalog(
+    live: dict[str, Path],
+) -> None:
+    """The rows hold a null, a row without a value set, and an empty value set."""
+    frame = pd.read_parquet(live["catalog"])
+    frame["curation_schema_version"] = [None, "7.1.0", "7.1.0"]
+    frame["spatial"] = pd.array([None, True, False], dtype="boolean")
+    frame["tissue_type"] = pd.Series([None, [], ["tissue"]], dtype=object)
+    frame.to_parquet(live["catalog"])
+    pinned = census2_sdk.open_census([built(live) / release.MANIFEST_NAME])
+    current = census2_sdk.open_census([live["catalog"]])
+
+    rows = plain(current.catalog.drop(columns="source"))
+    assert plain(pinned.catalog.drop(columns="source")) == rows
+    assert rows["tissue_type"] == [None, [], ["tissue"]]
+    assert rows["spatial"] == [None, True, False]
+    assert rows["tissue"][2] == ["kidney"]
+    counts = plain(current._cell_counts())
+    assert plain(pinned._cell_counts()) == counts
+    assert sum(counts["n_cells"]) == 75
+    for obs_filter in (None, {"tissue": "lung"}, {"disease": "flu"}):
+        want = current.count_cells("homo_sapiens", obs_filter)
+        assert pinned.count_cells("homo_sapiens", obs_filter) == want
+
+
+def test_open_census_reads_only_the_files_of_the_catalog_rows(
+    live: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = built(live) / release.MANIFEST_NAME
+    read: list[list[str]] = []
+    read_files = catalog.read_files
+
+    def counted(directory: str, names: Any) -> dict[str, bytes]:
+        read.append(list(names))
+        return read_files(directory, names)
+
+    monkeypatch.setattr(catalog, "read_files", counted)
+    census = census2_sdk.open_census([manifest])
+    store = release.store_name("homo_sapiens")
+    (opened,) = read
+    assert opened[0] == f"{store}/zarr.json"
+    # One file for each array of the rows, and no other `zarr.json`.
+    arrays = {name.removeprefix(f"{store}/").partition("/c/")[0] for name in opened[1:]}
+    assert len(arrays) == len(opened) - 1
+    assert f"obsm/{release.VALUE_SETS}" in arrays
+    assert f"uns/{release.VALUE_SET_LABELS}" in arrays
+    assert {a.split("/")[0] for a in arrays} == {"obs", "obsm", "uns"}
+    assert f"uns/{release.CELL_COUNTS}" not in arrays
+
+    # The first count reads the one file of the cell counts, and the next reads none.
+    assert census.count_cells("homo_sapiens") == 75
+    assert read[1:] == [[f"{store}/uns/{release.CELL_COUNTS}/c/0/0"]]
+    assert census.count_cells("homo_sapiens", {"tissue": "kidney"}) == 20
+    assert len(read) == 2
+
+
+def test_a_release_at_a_remote_location_is_read_through_obstore(
+    live: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """obstore reads a `file://` URL, so the URL stands in for a bucket."""
+    manifest = built(live) / release.MANIFEST_NAME
+    schemes = (*catalog.REMOTE_SCHEMES, "file://")
+    monkeypatch.setattr(catalog, "REMOTE_SCHEMES", schemes)
+    census = census2_sdk.open_census([manifest.as_uri()])
+    assert census.count_cells("homo_sapiens") == 75
+    assert query(census, {"tissue": "kidney"}).n_obs == 20
+    assert list(census.releases) == [NAME]
+
+    (manifest.parent / row_file(manifest)).unlink()
+    with pytest.raises(release.ReleaseError, match="lacks a file") as error:
+        census2_sdk.open_census([manifest.as_uri()])
+    assert manifest.as_uri() in str(error.value)
+
+
+def test_a_changed_file_of_the_cell_counts_fails_the_count(
+    live: dict[str, Path],
+) -> None:
+    manifest = built(live) / release.MANIFEST_NAME
+    store = manifest.parent / release.store_name("homo_sapiens")
+    (store / "uns" / release.CELL_COUNTS / "c" / "0" / "0").write_bytes(b"other")
+    # `open_census` does not read the cell counts.
+    census = census2_sdk.open_census([manifest])
+    with pytest.raises(release.ReleaseError, match="SHA-256") as error:
+        census.count_cells("homo_sapiens")
+    assert str(manifest) in str(error.value)
+    assert query(census, {"tissue": "kidney"}).n_obs == 20
+
+
+def test_a_release_of_a_catalog_without_cell_counts_refuses_a_count(
+    live: dict[str, Path],
+) -> None:
+    pd.read_parquet(live["catalog"]).drop(columns=catalog.COUNTS).to_parquet(
+        live["catalog"]
+    )
+    manifest = built(live) / release.MANIFEST_NAME
+    census = census2_sdk.open_census([manifest])
+    assert query(census, {"tissue": "kidney"}).n_obs == 20
+    with pytest.raises(ValueError, match="no cell counts") as error:
+        census.count_cells("homo_sapiens")
+    assert str(manifest) in str(error.value)
 
 
 def test_the_manifest_pins_the_stores_and_the_files(live: dict[str, Path]) -> None:
     directory = built(live)
     manifest = json.loads((directory / release.MANIFEST_NAME).read_text())
     assert release.validate_manifest(manifest) == manifest
-    assert manifest["version"] == 1
+    assert manifest["version"] == 2
     assert manifest["release"] == NAME
     assert manifest["gene_reference_version"] == {"homo_sapiens": "GENCODE v48"}
     assert manifest["stores"] == [
@@ -700,13 +875,9 @@ def test_a_later_write_does_not_change_the_release(live: dict[str, Path]) -> Non
 @pytest.mark.parametrize(
     ("owner", "step", "written"),
     [
-        # The build stops after the snapshot, and then at the rename of the manifest.
-        (build_release, "read_var", [release.CATALOG_NAME]),
-        (
-            Path,
-            "replace",
-            [release.CATALOG_NAME, "census/homo_sapiens.zarr/zarr.json"],
-        ),
+        # The build stops at the first store, and then at the rename of the manifest.
+        (build_release, "read_var", []),
+        (Path, "replace", ["census/homo_sapiens.zarr/zarr.json"]),
     ],
 )
 def test_a_stopped_build_leaves_no_manifest(
@@ -791,9 +962,7 @@ def test_the_builder_refuses_a_directory_that_holds_a_release(
     with pytest.raises(FileExistsError, match=NAME):
         built(live)
     assert (directory / release.MANIFEST_NAME).read_bytes() == manifest
-    assert (directory / release.CATALOG_NAME).read_bytes() != live[
-        "catalog"
-    ].read_bytes()
+    assert list(organism_store(directory, "homo_sapiens").obs_names) == list(STORES)
 
 
 @pytest.mark.parametrize("name", ["", ".", "..", "a/b"])

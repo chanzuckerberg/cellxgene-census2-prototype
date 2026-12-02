@@ -43,7 +43,7 @@ For the 1,258 stores written from Census 1 LTS `2025-11-08`, the column holds
 
 ## Build a release
 
-A release is a directory that pins the live catalog at one point in time (design 3.3).
+A release is a directory that pins the rows of the live catalog at one point in time (design 3.3).
 `tools/build_release.py` is the prototype stand-in for the release builder. It reads the live
 catalog one time, the `var` of each store, and the per-gene nnz file next to each store. It reads
 no expression data.
@@ -54,19 +54,17 @@ python census2-sdk/tools/build_release.py catalog.parquet releases/ 2026-09-01
 
 ```text
 releases/2026-09-01/
-├── catalog.parquet               the live catalog content, unchanged
 ├── census/<organism>.zarr        one AnnData-Zarr store for each organism
 └── manifest.json                 the last write
 ```
 
-- `catalog.parquet` is the content that the builder read. The snapshot keeps the `store_uri`
-  column, so a release query opens the stores at the same locations.
 - The store of an organism is an AnnData, and `anndata.read_zarr` opens it. `obs` has one row for
   each store of the organism, with the `dataset_id` as the index. `var` has one row for each gene,
   with the `feature_id` as the index. `X` is a dense boolean matrix, and a value is True when the
   dataset measured the gene.
-- The store also holds the catalog rows of the organism. Each catalog column with one value for
-  each dataset is a column of `obs`. `obsm["value_sets"]` is a boolean matrix that holds the value
+- The store also holds the catalog rows of the organism, and the release holds no copy of the
+  Parquet file. Each catalog column with one value for each dataset is a column of `obs`. The
+  `store_uri` column is one of them, so a release query opens the stores at the same locations. `obsm["value_sets"]` is a boolean matrix that holds the value
   sets of the 18 indexed columns, and `uns["value_set_labels"]` names its columns.
   `uns["cell_counts"]` is an integer matrix with one row for each cell count entry.
   `census2_sdk.release` defines these parts. Each array of these parts is one chunk, so a reader
@@ -75,7 +73,7 @@ releases/2026-09-01/
   of the gene. `n_measured_obs` is the number of cells of the datasets that measured the gene. For
   `nnz`, the builder adds the per-gene nnz files that the ingest task writes next to the stores
   (design 3.4). A store without its file stops the build.
-- `manifest.json` pins the snapshot, each file of the stores, and the
+- `manifest.json` pins each file of the stores and the
   `dataset_version_id` of each store. The section "Query a release" lists its fields.
 
 The caller gives the name of the release. The builder writes the manifest last, so a directory with
@@ -86,7 +84,7 @@ live catalog and the stores can be remote.
 
 A release holds one gene reference version for each organism (design 1.5). The builder refuses a
 catalog in which the rows of one organism record two versions, or in which a row records none.
-`open_census` applies the same rule to the snapshot of a release.
+`open_census` applies the same rule to the rows of a release.
 
 The builder adds the nnz arrays by position, and a column of `X` is one position in the `var` of
 each store. A position names one gene in each store only when the stores hold the same genes in
@@ -176,9 +174,10 @@ holds one `measured` value for each gene of the reference.
 
 ## Query a release
 
-A source is a catalog or the manifest of a release. A release is a directory that holds a snapshot
-of the catalog, `catalog.parquet`, and a `manifest.json` (design 3.3). The manifest pins the
-snapshot by its SHA-256 and lists the `dataset_version_id` of each store.
+A source is a catalog or the manifest of a release. A release is a directory that holds one store
+for each organism, with the catalog rows of the organism, and a `manifest.json` (design 3.3). The
+manifest pins each file of these stores by its SHA-256 and lists the `dataset_version_id` of each
+dataset store.
 
 ```python
 census = census2_sdk.open_census(
@@ -186,33 +185,41 @@ census = census2_sdk.open_census(
 )
 ```
 
-The SDK reads `catalog.parquet` from the directory of the manifest, and then queries that snapshot
-as it queries a catalog. Thus each call of `Census` and the checks before concatenation are the same
-for a release, a catalog, and a mix of the two. A later write to the live catalog does not
-change the snapshot. `uns["census2"]["releases"]` maps the name of each release among the sources
+The SDK reads the catalog rows from the stores in the directory of the manifest, and then queries
+those rows as it queries a catalog. Thus each call of `Census` and the checks before concatenation
+are the same for a release, a catalog, and a mix of the two. A later write to the live catalog does
+not change the release. `uns["census2"]["releases"]` maps the name of each release among the sources
 to the SHA-256 of its manifest. The SDK refuses two sources that name the same release.
+
+The SDK reads only the files that hold the catalog rows, at the same time, and it checks the
+SHA-256 of each file against the manifest. These files are the root `zarr.json` of each store and
+one file for each array of `obs`, of the value sets, and of their labels. The SDK reads the file of
+the cell counts at the first call of `count_cells`. It does not read `X` or `var`. A live catalog
+stays a Parquet file.
 
 The manifest is UTF-8 JSON with five fields, and `census2_sdk.release` defines them:
 
 | Field | Content |
 | --- | --- |
-| `version` | `1`, the format of the manifest |
+| `version` | `2`, the format of the manifest |
 | `release` | the name of the release, which is the name of its directory |
 | `gene_reference_version` | the gene reference version of each organism |
 | `stores` | one `{"dataset_version_id": ...}` for each store |
 | `files` | the SHA-256 of each other file of the release, by its path in the directory |
 
-The manifest pins the identity of each store and not its content. It holds no `writer_version` and
-no content digest of a store, because no store and no catalog row records either value. The design
-record reserves the format of the manifest, so these fields are the format of version 1.
+The manifest pins the identity of each dataset store and not its content. It holds no
+`writer_version` and no content digest of a dataset store, because no store and no catalog row
+records either value. The design record reserves the format of the manifest, so these fields are
+the format of version 2. Version 1 pinned a Parquet copy of the catalog, and the SDK refuses it.
 
-The SDK compares three parts of the snapshot with the manifest. The parts are the SHA-256 of the
-file, the `dataset_version_id` of the rows, and the gene reference version of each organism. The
-rows of an organism must record the one version that the manifest gives for it, and the manifest
-must name no other organism. A row that records no version fails this comparison.
+The SDK compares three parts of the release with the manifest. The parts are the SHA-256 of each
+file that it reads, the `dataset_version_id` of the rows, and the gene reference version of each
+organism. The manifest must pin one store for each organism that it names, and no other store. The
+rows of an organism must record the one version that the manifest gives for it. A row that records
+no version fails this comparison.
 
 `open_census` raises `release.ReleaseError`, a `ValueError`, in three cases: a malformed manifest,
-an absent snapshot, and a snapshot that differs from the manifest. A source that does not exist
+an absent file of a store, and a file or a row that differs from the manifest. A source that does not exist
 raises `FileNotFoundError`. `open_census` opens no store. A store that does not exist fails the
 query that reads it, and the error names the store, the dataset, and the source.
 

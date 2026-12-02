@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a release from the live catalog: one directory that pins the catalog.
+"""Build a release from the live catalog: one directory that pins the catalog rows.
 
 The release builder is not part of the SDK. The SDK reads a release; the Census 2 team
 publishes one (design 3.3). This script is the prototype stand-in for that builder.
@@ -8,13 +8,13 @@ publishes one (design 3.3). This script is the prototype stand-in for that build
 
 The builder writes the directory `<releases>/<name>/`, on the local file system:
 
-    catalog.parquet               the live catalog content, unchanged
     census/<organism>.zarr        one AnnData-Zarr store for each organism
     manifest.json                 the last write
 
-The builder reads the live catalog one time and writes that content unchanged. It
-derives each other file from the same content. The live catalog and the stores can be
-remote. A remote location needs the `s3` extra and credentials in the environment.
+The builder reads the live catalog one time, and it derives each file of the release
+from that content. The release holds no copy of the Parquet file: the stores hold the
+catalog rows. The live catalog and the stores can be remote. A remote location needs
+the `s3` extra and credentials in the environment.
 
 The store of an organism is an AnnData that `anndata.read_zarr` opens. `obs` has one
 row for each store of the organism, and the index is the `dataset_id`. `var` has one
@@ -84,14 +84,6 @@ def _require_name(value: str, kind: str) -> None:
         raise ValueError(f"the {kind} {value!r} is not a file name")
 
 
-def _write(directory: pathlib.Path, path: str, data: bytes) -> str:
-    """Write one file of the release. Return its SHA-256 for the manifest."""
-    target = directory / path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
-    return hashlib.sha256(data).hexdigest()
-
-
 def _one_chunk(
     write: Any,
     group: Any,
@@ -149,7 +141,7 @@ def reference_versions(frame: pd.DataFrame) -> dict[str, str]:
 
     A release holds one version for each organism. The builder refuses an organism
     whose rows record two versions, or a row that records none. `open_manifest` of
-    the SDK applies the same rule to the snapshot of a release.
+    the SDK applies the same rule to the rows of a release.
     """
     versions: dict[str, str] = {}
     for organism, rows in frame.groupby("organism", sort=True):
@@ -385,8 +377,8 @@ def build(
 ) -> release.Manifest:
     """Write the release `name` of the live catalog under `releases`.
 
-    Return the manifest. The steps follow design 3.3: the catalog snapshot, the
-    store of each organism, and then the manifest.
+    Return the manifest. The builder writes the store of each organism, with the
+    catalog rows of the organism, and then the manifest (design 3.3).
     """
     _require_name(name, "release name")
     directory = pathlib.Path(releases) / name
@@ -417,7 +409,7 @@ def build(
 
     # Two builds of one name cannot both make the directory.
     directory.mkdir(parents=True)
-    files = {release.CATALOG_NAME: _write(directory, release.CATALOG_NAME, content)}
+    files: dict[str, str] = {}
     bucket_clients = catalog.clients(frame["store_uri"].astype(str))
     for organism, rows in frame.groupby("organism", sort=True):
         uris = [str(uri) for uri in rows["store_uri"]]

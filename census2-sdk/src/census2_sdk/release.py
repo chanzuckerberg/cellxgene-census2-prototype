@@ -1,28 +1,27 @@
-"""The release manifest: the file that pins the catalog and the stores of one release.
+"""A release: the manifest and the stores that pin the catalog rows of one release.
 
 A release is a directory that the release builder writes (design 3.3). The directory
-holds a snapshot of the live catalog in `CATALOG_NAME`, and the manifest in
+holds one AnnData-Zarr store for each organism, at `store_name`, and the manifest in
 `MANIFEST_NAME`. The release builder writes the manifest last, so a directory with a
 manifest is a complete release.
 
 `open_census` accepts a manifest as a source (design 4.1). `open_manifest` reads the
-catalog snapshot from the directory of the manifest and checks it against the manifest.
-The SDK then uses the snapshot as it uses a catalog.
+catalog rows of the release from the stores of its organisms and checks them against
+the manifest. The SDK then uses the rows as it uses the rows of a catalog.
 
 A release holds one gene reference version for each organism (design 1.5). Thus each
-row of the snapshot must record the version that the manifest gives for its organism.
-The SDK refuses a release with a row that records no version, and the release builder
-refuses a catalog with such a row.
+row must record the version that the manifest gives for its organism. The SDK refuses
+a release with a row that records no version, and the release builder refuses a
+catalog with such a row.
 
-The release holds one AnnData-Zarr store for each organism, at `store_name`. The store
-holds the catalog rows of the organism in three parts:
+The store of an organism holds the catalog rows of the organism in three parts:
 
 - `obs` has one row for each dataset, and its index is the `dataset_id`. Each catalog
   column that holds one value for each dataset is a column of `obs`. A column that no
   row records is absent.
 - `obsm[VALUE_SETS]` is a boolean matrix with one row for each dataset. It holds the
   value sets of the columns of `catalog.INDEXED`, and `uns[VALUE_SET_LABELS]` names its
-  columns. The label `<column>\t<value>` marks the datasets that hold the value. The
+  columns. The label `<column>\\t<value>` marks the datasets that hold the value. The
   label `<column>` marks the datasets that record a value set for the column. A
   dataset that records no value set is not a dataset with an empty set, because the
   catalog cannot exclude it (design 2.2).
@@ -32,31 +31,44 @@ holds the catalog rows of the organism in three parts:
   `uns[VALUE_SET_LABELS]`, or -1 for a null. A catalog without cell counts gives a
   store without this matrix.
 
-Each array of these parts is one chunk, which is one object in the release directory.
+Each array of these parts is one chunk, which is one file of the release. The store
+has consolidated metadata, so its root `zarr.json` describes each array. Thus the SDK
+reads the root `zarr.json` and one file for each array of the parts that it needs. It
+reads these files at the same time. `open_manifest` reads `obs` and the value sets.
+The SDK reads the cell counts when the first call of `count_cells` needs them. It
+does not read `X` or `var`.
 
 The manifest is UTF-8 JSON, and `Manifest` declares its fields. `validate_manifest`
 checks them. The design record reserves the format of the manifest (design section 8),
 so these fields are the format of `MANIFEST_VERSION`.
 
-The manifest pins the identity of each store and not its content. It holds no content
-digest for a store and no `writer_version`, because no store and no catalog row records
-either value.
+The manifest holds the SHA-256 of each file of the stores, and the SDK checks the
+digest of each file that it reads. The manifest pins the identity of each dataset
+store and not its content. It holds no content digest for a dataset store and no
+`writer_version`, because no store and no catalog row records either value.
 """
 
+import functools
 import hashlib
-import io
 import json
 import pathlib
 import re
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypedDict, cast
+
+import numpy as np
+import pandas as pd
+import zarr
+import zarr.buffer.cpu
+import zarr.storage
+from anndata.io import read_elem
 
 from census2_sdk import catalog
 
 # The format of the manifest. Raise it when a field changes meaning or goes away.
 # The SDK refuses a version that it does not know.
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 MANIFEST_NAME = "manifest.json"
-CATALOG_NAME = "catalog.parquet"
 # The directory of the release that holds one AnnData-Zarr store for each organism.
 STORE_DIRECTORY = "census"
 # The parts of the store of an organism that hold its catalog rows, next to `obs`:
@@ -68,6 +80,10 @@ CELL_COUNTS = catalog.COUNTS
 COUNT_COLUMNS = ("dataset", *catalog.COUNTED, "is_primary_data", "n_cells")
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# The root metadata file of the store of an organism, as a path in the release.
+_STORE_ROOT = re.compile(rf"{STORE_DIRECTORY}/[^/]+\.zarr/zarr\.json")
+# The parts of a store that hold the catalog rows without the cell counts.
+_ROW_PARTS = ("obs", f"obsm/{VALUE_SETS}", f"uns/{VALUE_SET_LABELS}")
 
 
 class StoreEntry(TypedDict):
@@ -84,7 +100,7 @@ class Manifest(TypedDict):
     release: str
     # The gene reference version of each organism, such as "GENCODE v48" (design 1.5).
     gene_reference_version: dict[str, str]
-    # One entry for each row of the catalog snapshot.
+    # One entry for each catalog row of the release.
     stores: list[StoreEntry]
     # The SHA-256 of each other file of the release, in hex. The key is the path of
     # the file in the release directory.
@@ -94,8 +110,8 @@ class Manifest(TypedDict):
 class ReleaseError(ValueError):
     """A release that the SDK cannot use.
 
-    The manifest is malformed, or the catalog snapshot is absent or differs from the
-    manifest.
+    The manifest is malformed, or a file of the release is absent or differs from
+    the manifest.
     """
 
 
@@ -123,7 +139,7 @@ def validate_manifest(obj: object) -> Manifest:
 
     A manifest comes from a file, which is external input, so this function checks
     its type at run time. The manifest must have exactly the fields of `Manifest`,
-    and `version` must be `MANIFEST_VERSION`. `files` must hold `CATALOG_NAME`.
+    and `version` must be `MANIFEST_VERSION`.
     """
     if not isinstance(obj, dict):
         raise ReleaseError(
@@ -163,31 +179,206 @@ def validate_manifest(obj: object) -> Manifest:
         for path, digest in files.items()
     ):
         raise ReleaseError("manifest files must map each path to a SHA-256 in hex")
-    if CATALOG_NAME not in files:
-        raise ReleaseError(f"manifest files holds no {CATALOG_NAME}")
     return cast("Manifest", obj)
 
 
-def _sibling(source: str, name: str) -> str:
-    """The location of the file `name` in the directory of `source`."""
+def _directory(source: str) -> str:
+    """The directory of the manifest `source`."""
     if catalog.is_remote(source):
-        return f"{source.rpartition('/')[0]}/{name}"
-    return str(pathlib.Path(source).with_name(name))
+        return source.rpartition("/")[0]
+    return str(pathlib.Path(source).parent)
 
 
 def _strings(values: list[Any]) -> list[str | None]:
     return [None if value is None else str(value) for value in values]
 
 
-def open_manifest(source: str, raw: bytes) -> tuple[Manifest, io.BytesIO]:
-    """The manifest in `raw`, and the content of the catalog snapshot that it pins.
+def _part_files(manifest: Manifest, organism: str, parts: Sequence[str]) -> list[str]:
+    """The files of the arrays under `parts` of the store of `organism`.
 
-    `raw` is the content of `source`. The snapshot is `CATALOG_NAME` in the directory
-    of `source`. Its SHA-256 must be the digest in the manifest. It must be a catalog,
-    and its rows must name the stores of the manifest. The rows of each organism must
-    record the one gene reference version that the manifest gives for that organism.
-    The manifest must name no other organism. Each failure raises `ReleaseError`, and
-    the message names `source`.
+    The manifest lists each file of the store. The root `zarr.json` describes each
+    array, so the SDK reads no other `zarr.json`.
+    """
+    prefixes = tuple(f"{store_name(organism)}/{part}/" for part in parts)
+    return [
+        name
+        for name in manifest["files"]
+        if name.startswith(prefixes) and not name.endswith("/zarr.json")
+    ]
+
+
+def _verified(
+    source: str, manifest: Manifest, names: Sequence[str]
+) -> dict[str, bytes]:
+    """The content of the files `names` of the release, each checked against the manifest.
+
+    The SHA-256 of each file must be the digest that the manifest pins for it.
+    """
+    try:
+        contents = catalog.read_files(_directory(source), names)
+    except FileNotFoundError as e:
+        raise ReleaseError(
+            f"{source}: the release lacks a file that the manifest pins: {e}"
+        ) from e
+    for name, content in contents.items():
+        digest = hashlib.sha256(content).hexdigest()
+        pinned = manifest["files"][name]
+        if digest != pinned:
+            raise ReleaseError(
+                f"{source}: {name} has the SHA-256 {digest}, "
+                f"and the manifest pins {pinned}"
+            )
+    return contents
+
+
+def _group(organism: str, root: bytes, files: Mapping[str, bytes]) -> zarr.Group:
+    """The store of `organism` as a group that reads the checked content in memory.
+
+    `root` is the content of the root `zarr.json` of the store. `files` holds the
+    content of the other files that a read needs, by their paths in the release. A
+    store without consolidated metadata raises ValueError.
+    """
+    prefix = f"{store_name(organism)}/"
+    buffers: dict[str, zarr.buffer.cpu.Buffer] = {
+        name.removeprefix(prefix): zarr.buffer.cpu.Buffer.from_bytes(content)
+        for name, content in files.items()
+        if name.startswith(prefix)
+    }
+    buffers["zarr.json"] = zarr.buffer.cpu.Buffer.from_bytes(root)
+    store = zarr.storage.MemoryStore(cast("Any", buffers), read_only=True)
+    return zarr.open_group(store, mode="r", use_consolidated=True)
+
+
+def _rows(group: zarr.Group) -> tuple[pd.DataFrame, list[str]]:
+    """The catalog rows of one store, as `catalog.load` gives them, and the labels.
+
+    `obs` supplies the columns with one value for each dataset. The value set
+    matrix supplies each column of `catalog.INDEXED`: an array of the values that the
+    dataset holds, in sorted order, or None for a dataset that records no value set.
+    """
+    obs = read_elem(group["obs"])
+    if not isinstance(obs, pd.DataFrame):
+        raise TypeError(f"obs is {type(obs).__name__}, and not an encoded dataframe")
+    sets = np.asarray(read_elem(group[f"obsm/{VALUE_SETS}"]))
+    names = np.asarray(read_elem(group[f"uns/{VALUE_SET_LABELS}"]))
+    labels = [str(name) for name in names]
+    if sets.dtype != np.bool_ or sets.shape != (len(obs), len(labels)):
+        raise ValueError(
+            f"the value set matrix is {sets.dtype} of shape {sets.shape}, and the "
+            f"store holds {len(obs)} datasets and {len(labels)} labels"
+        )
+    flags: dict[str, int] = {}
+    held: dict[str, list[int]] = {column: [] for column in catalog.INDEXED}
+    for position, name in enumerate(labels):
+        column, tab, _ = name.partition("\t")
+        if column not in held:
+            raise ValueError(f"the label {name!r} names no indexed column")
+        if tab:
+            held[column].append(position)
+        else:
+            flags[column] = position
+    frame = obs.reset_index(names="dataset_id")
+    for column, positions in held.items():
+        values = np.array(
+            [labels[p].partition("\t")[2] for p in positions], dtype=object
+        )
+        datasets, picked = np.nonzero(sets[:, positions])
+        ends = np.cumsum(np.bincount(datasets, minlength=len(obs)))
+        cells = np.split(values[picked], ends[:-1])
+        # A store without the flag column of `column` records no value set for it.
+        recorded = sets[:, flags[column]] if column in flags else [False] * len(obs)
+        frame[column] = pd.Series(
+            [cell if has else None for cell, has in zip(cells, recorded, strict=True)],
+            dtype=object,
+        )
+    return frame, labels
+
+
+def _counts(
+    group: zarr.Group, labels: Sequence[str], version_ids: np.ndarray
+) -> pd.DataFrame:
+    """The cell count entries of one store, as `catalog.load_counts` gives them.
+
+    A store without the cell count matrix raises ValueError, as a catalog without
+    the `cell_counts` column does.
+    """
+    path = f"uns/{CELL_COUNTS}"
+    if path not in group:
+        raise ValueError(
+            "the release has no cell counts; build it again from a catalog that "
+            f"has the {catalog.COUNTS} column"
+        )
+    table = np.asarray(read_elem(group[path]))
+    if (
+        table.ndim != 2
+        or table.shape[1] != len(COUNT_COLUMNS)
+        or table.dtype.kind != "i"
+    ):
+        raise ReleaseError(
+            f"the cell count matrix is {table.dtype} of shape {table.shape}, and "
+            f"its columns are {COUNT_COLUMNS}"
+        )
+    datasets, codes = table[:, 0], table[:, 1:-2]
+    if len(table) and (
+        datasets.min() < 0
+        or datasets.max() >= len(version_ids)
+        or codes.min() < -1
+        or codes.max() >= len(labels)
+    ):
+        raise ReleaseError(
+            "the cell count matrix names a dataset or a label that the store "
+            "does not hold"
+        )
+    # The code -1 of a null indexes the None at the end.
+    values = np.array(
+        [name.partition("\t")[2] for name in labels] + [None], dtype=object
+    )
+    frame = pd.DataFrame({"dataset_version_id": version_ids[datasets]})
+    for position, column in enumerate(catalog.COUNTED, start=1):
+        frame[column] = values[table[:, position]]
+    frame["is_primary_data"] = table[:, -2].astype(bool)
+    frame["n_cells"] = table[:, -1]
+    return frame
+
+
+# What `open_manifest` keeps of the store of each organism for the read of the cell
+# counts: the content of the root `zarr.json`, the labels, and the dataset versions.
+_Kept = dict[str, tuple[bytes, list[str], np.ndarray]]
+
+
+def _read_counts(source: str, manifest: Manifest, kept: _Kept) -> pd.DataFrame:
+    """The cell count entries of the release, from the store of each organism."""
+    part = (f"uns/{CELL_COUNTS}",)
+    names = [
+        name for organism in kept for name in _part_files(manifest, organism, part)
+    ]
+    contents = _verified(source, manifest, names)
+    frames = []
+    for organism, (root, labels, version_ids) in kept.items():
+        try:
+            group = _group(organism, root, contents)
+            frames.append(_counts(group, labels, version_ids))
+        except ReleaseError as e:
+            raise ReleaseError(f"{source}: {store_name(organism)}: {e}") from e
+    return pd.concat(frames, ignore_index=True)
+
+
+def open_manifest(
+    source: str, raw: bytes
+) -> tuple[Manifest, pd.DataFrame, Callable[[], pd.DataFrame]]:
+    """The manifest in `raw`, the catalog rows that it pins, and a read of the cell counts.
+
+    `raw` is the content of `source`. The rows come from the store of each organism
+    in the directory of `source`, as `catalog.load` gives the rows of a catalog. The
+    third value is a function that reads the cell count entries, as
+    `catalog.load_counts` gives them.
+
+    The manifest must pin one store for each organism that it names, and no other
+    store. The SHA-256 of each file that the SDK reads must be the digest in the
+    manifest. Each store must hold the catalog rows of its organism, and the rows
+    must name the stores of the manifest. The rows of each organism must record the
+    one gene reference version that the manifest gives for that organism. Each
+    failure raises `ReleaseError`, and the message names `source`.
     """
     try:
         manifest = validate_manifest(json.loads(raw))
@@ -195,42 +386,56 @@ def open_manifest(source: str, raw: bytes) -> tuple[Manifest, io.BytesIO]:
         raise ReleaseError(
             f"{source} is not a catalog and not a release manifest: {e}"
         ) from e
-    try:
-        snapshot = catalog.read(_sibling(source, CATALOG_NAME))
-    except FileNotFoundError as e:
-        raise ReleaseError(f"{source}: the release holds no {CATALOG_NAME}") from e
-    pinned = manifest["files"][CATALOG_NAME]
-    digest = hashlib.sha256(snapshot.getvalue()).hexdigest()
-    if digest != pinned:
+    versions = manifest["gene_reference_version"]
+    roots = {organism: f"{store_name(organism)}/zarr.json" for organism in versions}
+    pinned = sorted(name for name in manifest["files"] if _STORE_ROOT.fullmatch(name))
+    if not roots or pinned != sorted(roots.values()):
         raise ReleaseError(
-            f"{source}: {CATALOG_NAME} has the SHA-256 {digest}, "
-            f"and the manifest pins {pinned}"
+            f"{source}: the manifest gives the gene reference versions {versions}, "
+            f"and it pins the stores {pinned}"
         )
-    try:
-        frame = catalog.load(snapshot)
-        rows = sorted(str(v) for v in frame["dataset_version_id"])
-    except (KeyError, ValueError, OSError) as e:
-        # pyarrow raises a ValueError or an OSError for content that is not Parquet.
-        raise ReleaseError(f"{source}: {CATALOG_NAME} is not a catalog: {e!r}") from e
-    if rows != sorted(store["dataset_version_id"] for store in manifest["stores"]):
+    names = list(roots.values())
+    for organism in versions:
+        names += _part_files(manifest, organism, _ROW_PARTS)
+    contents = _verified(source, manifest, names)
+
+    frames = []
+    kept: _Kept = {}
+    for organism, root in roots.items():
+        try:
+            rows, labels = _rows(_group(organism, contents[root], contents))
+            version_ids = rows["dataset_version_id"].astype(str).to_numpy()
+            if set(rows["organism"].astype(str)) != {organism}:
+                raise ValueError(f"a row records another organism than {organism}")
+        except (KeyError, ValueError, TypeError, OSError) as e:
+            # zarr and anndata raise these errors for content that is not a store.
+            raise ReleaseError(
+                f"{source}: {store_name(organism)} does not hold the catalog rows "
+                f"of {organism}: {e!r}"
+            ) from e
+        frames.append(rows)
+        kept[organism] = (contents[root], labels, version_ids)
+    frame = pd.concat(frames, ignore_index=True)
+
+    stored = sorted(str(v) for v in frame["dataset_version_id"])
+    if stored != sorted(store["dataset_version_id"] for store in manifest["stores"]):
         raise ReleaseError(
-            f"{source}: the rows of {CATALOG_NAME} are not the stores of the manifest"
+            f"{source}: the rows of the release are not the stores of the manifest"
         )
-    # A row that records no organism or no version gives None, which no manifest holds.
-    # Each other value is compared as a string, which is how the release builder
-    # writes it into the manifest.
+    # A row that records no version gives None, which no manifest holds. Each other
+    # value is compared as a string, which is how the release builder writes it into
+    # the manifest.
     found: dict[str | None, set[str | None]] = {}
-    for organism, version in zip(
+    for organism_of_row, version in zip(
         _strings(catalog.recorded(frame, "organism")),
         _strings(catalog.recorded(frame, "gene_reference_version")),
         strict=True,
     ):
-        found.setdefault(organism, set()).add(version)
-    versions = manifest["gene_reference_version"]
+        found.setdefault(organism_of_row, set()).add(version)
     if found != {organism: {version} for organism, version in versions.items()}:
         listing = {o: sorted(found[o], key=str) for o in sorted(found, key=str)}
         raise ReleaseError(
-            f"{source}: the rows of {CATALOG_NAME} record the gene reference versions "
+            f"{source}: the rows of the release record the gene reference versions "
             f"{listing}, and the manifest gives {versions}"
         )
-    return manifest, snapshot
+    return manifest, frame, functools.partial(_read_counts, source, manifest, kept)
