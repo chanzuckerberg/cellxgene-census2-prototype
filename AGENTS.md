@@ -20,19 +20,23 @@ When we change an interface, do not add backward-compatibility shims (unless the
 
 ## Python style
 
-Lint and format the Python code with `pipx run ruff` before you commit a change to it. Run it in
+Lint and format the Python code with ruff before you commit a change to it. Run it in
 this order, and let ruff fix as much as it can before you touch anything yourself:
 
 ```bash
-pipx run ruff check --fix .     # ruff fixes what it can
-pipx run ruff format .
-pipx run ruff check .           # then work through what is left, by hand
+pipx run 'ruff~=0.17.0' check --fix .     # ruff fixes what it can
+pipx run 'ruff~=0.17.0' format .
+pipx run 'ruff~=0.17.0' check .           # then work through what is left, by hand
 ```
 
-`pipx run` takes the current ruff release. We take its default rules and its default width, and
-the root `ruff.toml` adds one rule (see below). Nothing pins a version, and CI runs the same
-unpinned commands. The cost is that a ruff release can fail a commit that changed nothing. The fix
-is to run the commands again and commit the result.
+The commands pin the minor version of ruff, so `pipx run` takes a release in the 0.17 range. We
+take its default rules and its default width, and the root `ruff.toml` adds one rule (see below).
+The range changes only by a commit. CI and the local hooks run the same range. `required-version`
+in `ruff.toml` holds the range too, so ruff stops with an error when another minor version runs.
+
+To move to a new minor version, change the range in `ruff.toml`, in these commands, in the two CI
+workflows, and in `.pre-commit-config.yaml`. Then run the commands and commit what the new release
+changes.
 
 Every Python file carries a `.py` extension, the Nextflow module binaries included. Ruff finds
 files by extension, so a script without one is skipped without a word. That is also what keeps a
@@ -59,11 +63,11 @@ cd census2-dataset-writer && pip install -e '.[dev]' && mypy
 The settings live in the package's own `pyproject.toml` rather than in a repository-wide file, so
 run mypy from the package directory: from anywhere else it finds no configuration and silently
 drops `strict`. It also needs an environment where the package's dependencies are installed, so it
-cannot run isolated the way `pipx run ruff` does.
+cannot run isolated the way the ruff commands do.
 
 **Local hooks run these checks before a commit.** Install the hooks of `.pre-commit-config.yaml`
-with `prek install` or `pre-commit install`. The ruff hooks run `pipx run ruff check --fix .` and
-`pipx run ruff format .` on each commit, with the same unpinned release as CI. The mypy hooks run
+with `prek install` or `pre-commit install`. The ruff hooks run the `check --fix` and `format`
+commands above on each commit. The mypy hooks run
 from a package directory when a commit adds or changes a file of that package. They need the
 environment of the package. The SDK hook also runs for a change in `census2-dataset-writer`. A
 commit that only deletes files starts no mypy hook, and CI checks that commit.

@@ -35,13 +35,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Unpinned, so this runs what a committer runs. See the root AGENTS.md,
+      # The version range that a committer runs. See the root AGENTS.md,
       # "Python style".
       - name: Lint
-        run: pipx run ruff check census2-sdk
+        run: pipx run 'ruff~=0.17.0' check census2-sdk
 
       - name: Check formatting
-        run: pipx run ruff format --check census2-sdk
+        run: pipx run 'ruff~=0.17.0' format --check census2-sdk
 
   package:
     name: census2-sdk
