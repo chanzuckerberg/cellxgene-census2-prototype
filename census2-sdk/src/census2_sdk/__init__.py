@@ -393,7 +393,7 @@ def _mask(obs: pd.DataFrame, obs_filter: CanonicalFilter) -> np.ndarray:
     return mask
 
 
-def _hit(value: Any, column: str, wanted: frozenset[str]) -> bool:
+def _hit(value: Any, column: str, wanted: frozenset[str]) -> bool:  # noqa: ANN401  # one cell of a pandas column
     """True when one cell's value holds a wanted member. A null holds none."""
     return not pd.isna(value) and bool(wanted & set(members(str(value), column)))
 
@@ -506,7 +506,11 @@ def _read_measured(
     return np.asarray(node[:])
 
 
-def _read_obs_column(node: zarr.Array[Any] | zarr.Group, listed: Any, name: str) -> Any:
+def _read_obs_column(
+    node: zarr.Array[Any] | zarr.Group,
+    listed: Any,  # noqa: ANN401  # a row entry: a list, an array, None, or a scalar null
+    name: str,
+) -> Any:  # noqa: ANN401  # what `read_elem` gives for the column
     """One `obs` column of a store. `listed` is the catalog row's entry for `name`.
 
     This function is a faster form of `read_elem(node)` and returns the same column.
@@ -553,7 +557,7 @@ def _check_dataset_id(obs: pd.DataFrame, dataset_id: str, store_uri: str) -> Non
         )
 
 
-def _read_column_rows(node: zarr.Array[Any] | zarr.Group, rows: np.ndarray) -> Any:
+def _read_column_rows(node: zarr.Array[Any] | zarr.Group, rows: np.ndarray) -> Any:  # noqa: ANN401  # a pandas array with the dtype that `read_elem` gives
     """The values of one `obs` column at the row positions `rows`.
 
     For a nullable string column, the SDK makes strings for these rows only. The

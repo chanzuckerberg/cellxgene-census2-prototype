@@ -1,0 +1,7 @@
+# The ruff defaults and one more rule. See AGENTS.md, "Python style".
+[lint]
+# No `Any` annotation without a `noqa` comment that gives the reason.
+extend-select = ["ANN401"]
+
+[lint.per-file-ignores]
+"**/tests/**" = ["ANN401"]

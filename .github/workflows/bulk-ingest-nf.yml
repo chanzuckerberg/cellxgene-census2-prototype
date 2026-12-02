@@ -13,11 +13,15 @@ on:
       - "bulk-ingest-nf/**"
       - "census2-dataset-writer/**"
       - ".github/workflows/bulk-ingest-nf.yml"
+      # The lint job reads the rule that this file adds.
+      - "ruff.toml"
   pull_request:
     paths:
       - "bulk-ingest-nf/**"
       - "census2-dataset-writer/**"
       - ".github/workflows/bulk-ingest-nf.yml"
+      # The lint job reads the rule that this file adds.
+      - "ruff.toml"
 
 permissions:
   contents: read
