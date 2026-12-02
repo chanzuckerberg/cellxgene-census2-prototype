@@ -45,8 +45,8 @@ For the 1,258 stores written from Census 1 LTS `2025-11-08`, the column holds
 
 A release is a directory that pins the rows of the live catalog at one point in time (design 3.3).
 `tools/build_release.py` is the prototype stand-in for the release builder. It reads the live
-catalog one time, the `var` of each store, and the per-gene nnz file next to each store. It reads
-no expression data.
+catalog one time, the `var` and the `obs` metadata of each store, and the per-gene nnz file next to
+each store. It reads no expression data.
 
 ```bash
 python census2-sdk/tools/build_release.py catalog.parquet releases/ 2026-09-01
@@ -64,11 +64,17 @@ releases/2026-09-01/
   dataset measured the gene.
 - The store also holds the catalog rows of the organism, and the release holds no copy of the
   Parquet file. Each catalog column with one value for each dataset is a column of `obs`. The
-  `store_uri` column is one of them, so a release query opens the stores at the same locations. `obsm["value_sets"]` is a boolean matrix that holds the value
-  sets of the 18 indexed columns, and `uns["value_set_labels"]` names its columns.
-  `uns["cell_counts"]` is an integer matrix with one row for each cell count entry.
-  `census2_sdk.release` defines these parts. Each array of these parts is one chunk, so a reader
-  gets the catalog rows in few requests.
+  `store_uri` column is one of them, so a release query opens the stores at the same locations.
+  `obsm["value_sets"]` is a boolean matrix that holds the value sets of the 18 indexed columns, and
+  `uns["value_set_labels"]` names its columns. `uns["cell_counts"]` is an integer matrix with one
+  row for each cell count entry. `census2_sdk.release` defines these parts. Each array of these
+  parts is one chunk, so a reader gets the catalog rows in few requests.
+- `uns["cell_obs_schema"]` is a table with the schema of the `obs` of the dataset stores of the
+  organism. It has one row for each column, in the order of the columns. The index is the name of
+  the column, and `type` is its type in the store format: `category`, `bool`, `string`, `int64`, or
+  `float64` (`census2_dataset_writer.ColType`). The builder reads the schema from the metadata of
+  each store. It stops at a store whose columns differ from those of the first store in name, type,
+  or order. The SDK does not read this table.
 - The `var` of the store has two columns. `nnz` is the number of cells with a nonzero count
   of the gene. `n_measured_obs` is the number of cells of the datasets that measured the gene. For
   `nnz`, the builder adds the per-gene nnz files that the ingest task writes next to the stores
@@ -219,9 +225,9 @@ rows of an organism must record the one version that the manifest gives for it. 
 no version fails this comparison.
 
 `open_census` raises `release.ReleaseError`, a `ValueError`, in three cases: a malformed manifest,
-an absent file of a store, and a file or a row that differs from the manifest. A source that does not exist
-raises `FileNotFoundError`. `open_census` opens no store. A store that does not exist fails the
-query that reads it, and the error names the store, the dataset, and the source.
+an absent file of a store, and a file or a row that differs from the manifest. A source that does
+not exist raises `FileNotFoundError`. `open_census` opens no store. A store that does not exist
+fails the query that reads it, and the error names the store, the dataset, and the source.
 
 ## Count
 

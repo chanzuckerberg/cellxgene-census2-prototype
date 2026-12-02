@@ -31,6 +31,12 @@ The store of an organism holds the catalog rows of the organism in three parts:
   `uns[VALUE_SET_LABELS]`, or -1 for a null. A catalog without cell counts gives a
   store without this matrix.
 
+The store also holds the schema of the `obs` of the dataset stores of the organism.
+`uns[CELL_OBS_SCHEMA]` is a table with one row for each column of that `obs`, in the
+order of the columns. Its index is the name of the column. Its `type` column is the
+type of the column in the store format: `category`, `bool`, `string`, `int64`, or
+`float64`. The SDK does not read this table.
+
 Each array of these parts is one chunk, which is one file of the release. The store
 has consolidated metadata, so its root `zarr.json` describes each array. Thus the SDK
 reads the root `zarr.json` and one file for each array of the parts that it needs. It
@@ -76,6 +82,8 @@ STORE_DIRECTORY = "census"
 VALUE_SETS = "value_sets"
 VALUE_SET_LABELS = "value_set_labels"
 CELL_COUNTS = catalog.COUNTS
+# The table in `uns` with the columns of the `obs` of the dataset stores.
+CELL_OBS_SCHEMA = "cell_obs_schema"
 # The columns of the cell count matrix.
 COUNT_COLUMNS = ("dataset", *catalog.COUNTED, "is_primary_data", "n_cells")
 
@@ -253,8 +261,9 @@ def _rows(group: zarr.Group) -> tuple[pd.DataFrame, list[str]]:
     """The catalog rows of one store, as `catalog.load` gives them, and the labels.
 
     `obs` supplies the columns with one value for each dataset. The value set
-    matrix supplies each column of `catalog.INDEXED`: an array of the values that the
-    dataset holds, in sorted order, or None for a dataset that records no value set.
+    matrix supplies each column of `catalog.INDEXED`. A cell is an array of the values
+    that the dataset holds, in sorted order. A cell is None for a dataset that records
+    no value set.
     """
     obs = read_elem(group["obs"])
     if not isinstance(obs, pd.DataFrame):

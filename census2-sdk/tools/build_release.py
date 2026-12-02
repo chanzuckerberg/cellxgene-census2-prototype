@@ -35,6 +35,13 @@ The builder adds the per-gene nnz files that the writer makes next to the stores
 (design 3.4). `n_measured_obs` is the number of cells of the datasets that measured
 the gene. A store without its file stops the build.
 
+The store holds the schema of the cell `obs` of the organism in `uns`. The schema is
+the name and the type of each column of the `obs` of a dataset store, in order. The builder reads
+the schema from the metadata of each store, in the open that reads `var`, and it reads
+no cell value. The stores of one organism must hold the same columns with the same
+types, in the same order. The builder stops at a store that differs from the first
+store, and at a column whose form is no type of the store format.
+
 A column of `X` names one gene in each store only when the stores hold the same genes
 in the same order. The builder also adds the nnz arrays by position. Thus the builder
 compares the ordered gene identifiers of each store with those of the first store of
@@ -62,7 +69,7 @@ import posixpath
 import sys
 import warnings
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 import anndata
 import census2_dataset_writer
@@ -76,6 +83,11 @@ from anndata.io import read_elem
 from census2_sdk import catalog, release
 
 MEASURED = census2_dataset_writer.MEASURED_COLUMN
+ColType = census2_dataset_writer.ColType
+# The anndata encodings of a column of strings.
+_STRING_ENCODINGS = ("string-array", "nullable-string-array")
+# The schema of the cell `obs`: the name and the type of each column, in order.
+ObsSchema = list[tuple[str, str]]
 
 
 def _require_name(value: str, kind: str) -> None:
@@ -156,45 +168,86 @@ def reference_versions(frame: pd.DataFrame) -> dict[str, str]:
     return versions
 
 
-def read_var(
+def obs_schema(store_uri: str, obs: zarr.Group) -> ObsSchema:
+    """The columns of the `obs` of one store, in order, each with its type.
+
+    The type is a value of `census2_dataset_writer.ColType`, which the store format
+    defines. The function reads the metadata of each column and no cell value. A
+    column in a form that is no type of the store format stops the build.
+    """
+    schema: ObsSchema = []
+    for name in cast("list[str]", obs.attrs["column-order"]):
+        node = obs[name]
+        encoding = node.attrs.get("encoding-type")
+        dtype = str(node.dtype) if isinstance(node, zarr.Array) else None
+        if encoding == "categorical":
+            col_type = ColType.CATEGORY
+        elif encoding in _STRING_ENCODINGS:
+            col_type = ColType.STRING
+        elif encoding == "array" and dtype in ("bool", "int64", "float64"):
+            col_type = ColType(dtype)
+        else:
+            form = f"{encoding} of {dtype}" if dtype else str(encoding)
+            raise ValueError(
+                f"{store_uri}: the obs column {name} is {form}, which is no column "
+                "type of the store format"
+            )
+        schema.append((name, col_type.value))
+    return schema
+
+
+def read_store(
     store_uri: str, bucket_clients: catalog.Clients
-) -> tuple[np.ndarray, np.ndarray]:
-    """The gene identifiers of the `var` of one store, in order, and its `measured` flags.
+) -> tuple[np.ndarray, np.ndarray, ObsSchema]:
+    """The gene identifiers of one store, its `measured` flags, and its `obs` schema.
 
     The function opens the store one time. It reads the index of `var`, which is one
     string for each gene, and the `measured` column, which is one flag for each gene.
+    The schema comes from the metadata of `obs` (`obs_schema`).
     """
-    var = catalog.open_store(store_uri, bucket_clients)["var"]
-    if not isinstance(var, zarr.Group):
-        raise TypeError(f"{store_uri}: var must be an encoded dataframe")
+    group = catalog.open_store(store_uri, bucket_clients)
+    var, obs = group["var"], group["obs"]
+    if not isinstance(var, zarr.Group) or not isinstance(obs, zarr.Group):
+        raise TypeError(f"{store_uri}: var and obs must be encoded dataframes")
     if MEASURED not in var:
         raise ValueError(f"{store_uri}: var holds no {MEASURED} column")
     feature_ids = np.asarray(read_elem(var[str(var.attrs["_index"])])).astype(str)
-    return feature_ids, np.asarray(read_elem(var[MEASURED]), dtype=bool)
+    measured = np.asarray(read_elem(var[MEASURED]), dtype=bool)
+    return feature_ids, measured, obs_schema(store_uri, obs)
 
 
-def organism_var(
+def organism_stores(
     organism: str, uris: list[str], bucket_clients: catalog.Clients
-) -> tuple[np.ndarray, list[np.ndarray]]:
-    """The gene identifiers of one organism, and the `measured` flags of each store.
+) -> tuple[np.ndarray, list[np.ndarray], ObsSchema]:
+    """The gene identifiers of one organism, the `measured` flags of each store, and the `obs` schema.
 
     The stores of one organism must hold the same genes in the same order. A position
     in `var` then names one gene in each store (design 1.5). One gene reference
     version does not prove that order. Thus the function compares the
     identifiers of each store with those of the first store, and it refuses a store
     that differs. It keeps the identifiers of the first store only.
+
+    The stores must also hold the same `obs` columns with the same types, in the
+    same order. The schema of the first store is then the schema of the organism,
+    and the function refuses a store that differs.
     """
-    feature_ids, flags = read_var(uris[0], bucket_clients)
+    feature_ids, flags, schema = read_store(uris[0], bucket_clients)
     measured = [flags]
     for uri in uris[1:]:
-        other, flags = read_var(uri, bucket_clients)
+        other, flags, other_schema = read_store(uri, bucket_clients)
         if not np.array_equal(other, feature_ids):
             raise ValueError(
                 f"{uri}: the genes of var differ from {uris[0]}, the first store of "
                 f"{organism}, in identifier or in order"
             )
+        if other_schema != schema:
+            differ = sorted(set(other_schema) ^ set(schema)) or "the order"
+            raise ValueError(
+                f"{uri}: the obs columns differ from {uris[0]}, the first store of "
+                f"{organism}: {differ}"
+            )
         measured.append(flags)
-    return feature_ids, measured
+    return feature_ids, measured, schema
 
 
 def gene_nnz(
@@ -338,15 +391,17 @@ def organism_store(
     counts: pd.DataFrame | None,
     feature_ids: np.ndarray,
     measured: list[np.ndarray],
+    schema: ObsSchema,
 ) -> anndata.AnnData:
     """The store of one organism: a row for each store, a column for each gene.
 
     `X` is True where the dataset measured the gene. `var` holds two totals. `nnz` is
     the sum of the per-gene nnz files of the stores. `n_measured_obs` is the sum of
     `n_obs` over the datasets that measured the gene. `feature_ids` and `measured`
-    come from `organism_var`, and `measured` holds the flags of each row of `rows`.
+    come from `organism_stores`, and `measured` holds the flags of each row of `rows`.
     The stores hold the same genes in the same order, so a column names one gene in
     each store. `obs`, `obsm`, and `uns` hold the catalog rows, from `catalog_parts`.
+    `uns` also holds `schema`, the schema of the cell `obs`, as a table.
     """
     # Each sum is at most the cells of the organism, so this limit excludes an overflow.
     if sum(int(n) for n in rows["n_obs"]) > np.iinfo(np.int64).max:
@@ -362,7 +417,12 @@ def organism_store(
     ):
         nnz += gene_nnz(str(uri), str(version_id), flags, int(n_obs))
         n_measured_obs += flags * int(n_obs)
-    obs, sets, uns = catalog_parts(rows, counts)
+    obs, sets, parts = catalog_parts(rows, counts)
+    uns: dict[str, Any] = dict(parts)
+    uns[release.CELL_OBS_SCHEMA] = pd.DataFrame(
+        {"type": [col_type for _, col_type in schema]},
+        index=pd.Index([name for name, _ in schema], name="column"),
+    )
     var = pd.DataFrame(
         {"nnz": nnz, "n_measured_obs": n_measured_obs},
         index=pd.Index(feature_ids, name="feature_id"),
@@ -413,8 +473,12 @@ def build(
     bucket_clients = catalog.clients(frame["store_uri"].astype(str))
     for organism, rows in frame.groupby("organism", sort=True):
         uris = [str(uri) for uri in rows["store_uri"]]
-        feature_ids, measured = organism_var(str(organism), uris, bucket_clients)
-        store = organism_store(str(organism), rows, counts, feature_ids, measured)
+        feature_ids, measured, schema = organism_stores(
+            str(organism), uris, bucket_clients
+        )
+        store = organism_store(
+            str(organism), rows, counts, feature_ids, measured, schema
+        )
         files |= _write_store(directory, release.store_name(str(organism)), store)
 
     manifest = release.validate_manifest(

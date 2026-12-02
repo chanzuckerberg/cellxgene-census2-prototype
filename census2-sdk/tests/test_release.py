@@ -738,6 +738,104 @@ def test_each_array_of_the_catalog_parts_is_one_object(tmp_path: Path) -> None:
     assert np.asarray(back.obsm[release.VALUE_SETS]).all()
 
 
+def test_the_store_holds_the_schema_of_the_cell_obs(live: dict[str, Path]) -> None:
+    """The table has the `obs` columns of the fixture stores, in their order."""
+    schema = organism_store(built(live), "homo_sapiens").uns[release.CELL_OBS_SCHEMA]
+    assert schema.index.name == "column"
+    assert list(schema.columns) == ["type"]
+    assert list(zip(schema.index, schema["type"], strict=True)) == [
+        ("dataset_id", "category"),
+        ("tissue", "category"),
+        ("disease", "category"),
+        ("assay_ontology_term_id", "category"),
+        ("is_primary_data", "bool"),
+        ("observation_joinid", "string"),
+    ]
+    assert set(schema["type"]) <= {t.value for t in census2_dataset_writer.ColType}
+
+
+def test_the_schema_names_each_column_type_of_the_store_format(
+    tmp_path: Path,
+) -> None:
+    """One column of each `ColType`, in the forms in which anndata writes them."""
+    obs = pd.DataFrame(
+        {
+            "cell_type": pd.Categorical(["b", "a", "b"]),
+            "is_primary_data": np.array([True, False, True]),
+            "observation_joinid": pd.array(["x", "y", "z"]),
+            "nnz": np.arange(3, dtype=np.int64),
+            "raw_sum": np.arange(3, dtype=np.float64),
+        },
+        index=["c0", "c1", "c2"],
+    )
+    anndata.AnnData(obs=obs).write_zarr(tmp_path / "store.zarr")
+    group = zarr.open_group(tmp_path / "store.zarr", mode="r")["obs"]
+    assert isinstance(group, zarr.Group)
+    schema = build_release.obs_schema("store.zarr", group)
+    assert schema == [
+        ("cell_type", "category"),
+        ("is_primary_data", "bool"),
+        ("observation_joinid", "string"),
+        ("nnz", "int64"),
+        ("raw_sum", "float64"),
+    ]
+    types = [t.value for t in census2_dataset_writer.ColType]
+    assert sorted(col_type for _, col_type in schema) == sorted(types)
+
+
+def test_the_builder_reads_no_cell_value_of_obs(live: dict[str, Path]) -> None:
+    """The schema comes from the metadata, so `obs` content that cannot decode is not read."""
+    chunks = [
+        path for path in live["prefix"].glob("*.zarr/obs/**/c/**/*") if path.is_file()
+    ]
+    assert chunks
+    for path in chunks:
+        path.write_bytes(b"content that is no chunk")
+    schema = organism_store(built(live), "homo_sapiens").uns[release.CELL_OBS_SCHEMA]
+    assert list(schema.index[:2]) == ["dataset_id", "tissue"]
+    # A read of `obs` fails on this content.
+    with pytest.raises(Exception, match="checksum"):
+        anndata.read_zarr(live["prefix"] / "v-ds-a.zarr")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("one more column", r"\('n_genes', 'int64'\)"),
+        ("another type", r"\('is_primary_data', 'int64'\)"),
+        ("another order", "the order"),
+    ],
+)
+def test_the_builder_refuses_a_store_with_other_obs_columns(
+    live: dict[str, Path], change: str, message: str
+) -> None:
+    """The schema of the cell `obs` holds for each store of the organism."""
+    adata = make_store("ds-other", 4, REFERENCE_IDS[:3], ["lung"], ["normal"], 51)
+    obs = cast("pd.DataFrame", adata.obs)
+    if change == "one more column":
+        obs["n_genes"] = np.arange(4, dtype=np.int64)
+    if change == "another type":
+        obs["is_primary_data"] = obs["is_primary_data"].astype(np.int64)
+    if change == "another order":
+        adata.obs = obs[list(obs.columns[::-1])]
+    add_store(live, adata, "ds-other")
+    found = rf"v-ds-other.zarr.*obs columns.*v-ds-a.zarr.*homo_sapiens.*{message}"
+    with pytest.raises(ValueError, match=found):
+        built(live)
+    directory = live["catalog"].parent / "releases" / NAME
+    assert not (directory / release.MANIFEST_NAME).exists()
+
+
+def test_an_obs_column_outside_the_store_format_stops_the_build(
+    live: dict[str, Path],
+) -> None:
+    adata = make_store("ds-other", 4, REFERENCE_IDS[:3], ["lung"], ["normal"], 51)
+    cast("pd.DataFrame", adata.obs)["n_genes"] = np.arange(4, dtype=np.int32)
+    add_store(live, adata, "ds-other")
+    with pytest.raises(ValueError, match=r"v-ds-other.zarr.*n_genes is array of int32"):
+        built(live)
+
+
 def test_a_store_without_its_nnz_file_stops_the_build(live: dict[str, Path]) -> None:
     missing = nnz_file(live["prefix"], "ds-b")
     missing.unlink()
@@ -876,7 +974,7 @@ def test_a_later_write_does_not_change_the_release(live: dict[str, Path]) -> Non
     ("owner", "step", "written"),
     [
         # The build stops at the first store, and then at the rename of the manifest.
-        (build_release, "read_var", []),
+        (build_release, "read_store", []),
         (Path, "replace", ["census/homo_sapiens.zarr/zarr.json"]),
     ],
 )
