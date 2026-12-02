@@ -14,6 +14,26 @@ row of the snapshot must record the version that the manifest gives for its orga
 The SDK refuses a release with a row that records no version, and the release builder
 refuses a catalog with such a row.
 
+The release holds one AnnData-Zarr store for each organism, at `store_name`. The store
+holds the catalog rows of the organism in three parts:
+
+- `obs` has one row for each dataset, and its index is the `dataset_id`. Each catalog
+  column that holds one value for each dataset is a column of `obs`. A column that no
+  row records is absent.
+- `obsm[VALUE_SETS]` is a boolean matrix with one row for each dataset. It holds the
+  value sets of the columns of `catalog.INDEXED`, and `uns[VALUE_SET_LABELS]` names its
+  columns. The label `<column>\t<value>` marks the datasets that hold the value. The
+  label `<column>` marks the datasets that record a value set for the column. A
+  dataset that records no value set is not a dataset with an empty set, because the
+  catalog cannot exclude it (design 2.2).
+- `uns[CELL_COUNTS]` is an integer matrix with one row for each cell count entry, and
+  its columns are `COUNT_COLUMNS`. `dataset` is the row of the dataset in `obs`. The
+  column of a counted value holds the position of the label of the value in
+  `uns[VALUE_SET_LABELS]`, or -1 for a null. A catalog without cell counts gives a
+  store without this matrix.
+
+Each array of these parts is one chunk, which is one object in the release directory.
+
 The manifest is UTF-8 JSON, and `Manifest` declares its fields. `validate_manifest`
 checks them. The design record reserves the format of the manifest (design section 8),
 so these fields are the format of `MANIFEST_VERSION`.
@@ -39,6 +59,13 @@ MANIFEST_NAME = "manifest.json"
 CATALOG_NAME = "catalog.parquet"
 # The directory of the release that holds one AnnData-Zarr store for each organism.
 STORE_DIRECTORY = "census"
+# The parts of the store of an organism that hold its catalog rows, next to `obs`:
+# the matrix of the value sets in `obsm`, and its labels and the cell counts in `uns`.
+VALUE_SETS = "value_sets"
+VALUE_SET_LABELS = "value_set_labels"
+CELL_COUNTS = catalog.COUNTS
+# The columns of the cell count matrix.
+COUNT_COLUMNS = ("dataset", *catalog.COUNTED, "is_primary_data", "n_cells")
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -75,6 +102,16 @@ class ReleaseError(ValueError):
 def store_name(organism: str) -> str:
     """The path of the store of `organism` in the release directory."""
     return f"{STORE_DIRECTORY}/{organism}.zarr"
+
+
+def label(column: str, value: str | None = None) -> str:
+    """The label of one column of the value set matrix.
+
+    With a value, the column marks the datasets that hold `value` in `column`. With
+    no value, it marks the datasets that record a value set for `column`. No column
+    name holds a tab, so the first tab of a label ends the column name.
+    """
+    return column if value is None else f"{column}\t{value}"
 
 
 def _name(value: object) -> bool:

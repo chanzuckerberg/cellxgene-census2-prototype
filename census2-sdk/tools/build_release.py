@@ -16,12 +16,19 @@ The builder reads the live catalog one time and writes that content unchanged. I
 derives each other file from the same content. The live catalog and the stores can be
 remote. A remote location needs the `s3` extra and credentials in the environment.
 
-Each presence store is an AnnData that `anndata.read_zarr` opens. `obs` has one row
-for each store of the organism: the index is the `dataset_id`, and the one column is
-the `dataset_version_id`. `var` has one row for each gene of the organism, and the
-index is the `feature_id`. `X` is a dense boolean matrix. A value is True when the
-dataset measured the gene, from the `measured` column of the store's `var`. The
-builder reads `var` and no expression data.
+The store of an organism is an AnnData that `anndata.read_zarr` opens. `obs` has one
+row for each store of the organism, and the index is the `dataset_id`. `var` has one
+row for each gene of the organism, and the index is the `feature_id`. `X` is a dense
+boolean matrix. A value is True when the dataset measured the gene, from the
+`measured` column of the store's `var`. The builder reads `var` and no expression
+data.
+
+The store also holds the catalog rows of the organism, in `obs`, `obsm`, and `uns`.
+`census2_sdk.release` defines these parts. A catalog column with one value for each
+dataset is a column of `obs`. The value sets of the 18 indexed columns are one boolean
+matrix, and the cell counts are one integer matrix. The builder writes each array of
+these parts as one chunk. Thus a reader gets the catalog rows in few requests, which
+set the read time on object storage.
 
 `var` has two columns. `nnz` is the number of cells with a nonzero count of the gene.
 The builder adds the per-gene nnz files that the writer makes next to the stores
@@ -38,8 +45,8 @@ store). It reads the index in the same open that reads `measured`.
 The builder writes `manifest.json` last, so a directory with a manifest is a complete
 release. `census2_sdk.release` defines the manifest. Each release is a new directory,
 and the builder refuses a directory that exists. A build that stopped leaves a
-directory without a manifest. Remove that directory before the next build. A presence
-store is many files, and the manifest holds the SHA-256 of each of them.
+directory without a manifest. Remove that directory before the next build. A store is
+many files, and the manifest holds the SHA-256 of each of them.
 
 This version makes no dictionary file, no check of a store against its inventory, and
 no entry in the release index. The live catalog has no dictionary, and a store has no
@@ -53,12 +60,17 @@ import os
 import pathlib
 import posixpath
 import sys
+import warnings
+from collections.abc import Mapping
+from typing import Any
 
 import anndata
 import census2_dataset_writer
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq  # type: ignore[import-untyped]  # pyarrow has no types
 import zarr
+from anndata.experimental import write_dispatched
 from anndata.io import read_elem
 
 from census2_sdk import catalog, release
@@ -80,17 +92,49 @@ def _write(directory: pathlib.Path, path: str, data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _one_chunk(
+    write: Any,
+    group: Any,
+    name: str,
+    elem: Any,
+    *,
+    dataset_kwargs: Mapping[str, Any],
+    iospec: Any,
+) -> None:
+    """Write one element of the store. An array of the catalog parts is one chunk.
+
+    The parts are `obs`, `obsm`, and `uns`. anndata splits a large array into
+    chunks, and each chunk is one more object for a reader to request.
+    """
+    # anndata gives the name of the element in `group`, and not its path in the store.
+    path = f"{group.path}/{name}".lstrip("/")
+    if isinstance(elem, np.ndarray) and elem.size and path.startswith(("obs", "uns")):
+        dataset_kwargs = {**dataset_kwargs, "chunks": elem.shape}
+    write(group, name, elem, dataset_kwargs=dataset_kwargs)
+
+
 def _write_store(
     directory: pathlib.Path, path: str, adata: anndata.AnnData
 ) -> dict[str, str]:
-    """Write one AnnData-Zarr store of the release.
+    """Write one AnnData-Zarr store of the release, with consolidated metadata.
 
     Return the SHA-256 of each file of the store for the manifest, by its path in
     the release directory.
     """
     target = directory / path
     target.parent.mkdir(parents=True, exist_ok=True)
-    adata.write_zarr(target)
+    # `write_zarr` sets the chunks of `X` only, so the builder writes the elements
+    # through the callback that anndata supplies for this purpose. A string column
+    # stays a string column, which is one array and holds a null. `write_zarr` makes
+    # it a categorical, which is two arrays. With pandas 2, anndata writes a nullable
+    # string column only with this setting.
+    root = zarr.open_group(target, mode="w")
+    with anndata.settings.override(allow_write_nullable_strings=True):
+        write_dispatched(root, "/", adata, callback=_one_chunk)
+    with warnings.catch_warnings():
+        # zarr warns that consolidated metadata is not in the Zarr format 3 yet.
+        warnings.filterwarnings("ignore", message=r".*[Cc]onsolidated metadata.*")
+        zarr.consolidate_metadata(root.store)
     return {
         file.relative_to(directory).as_posix(): hashlib.sha256(
             file.read_bytes()
@@ -194,20 +238,123 @@ def gene_nnz(
     return nnz
 
 
-def presence_store(
+# The pandas type of an `obs` column, by the kind of its values. The first three
+# types hold a null, and a float column holds NaN for it.
+_OBS_DTYPES = {
+    "string": "string",
+    "integer": "Int64",
+    "boolean": "boolean",
+    "floating": "float64",
+}
+
+
+def obs_columns(rows: pd.DataFrame) -> pd.DataFrame:
+    """The catalog columns that hold one value for each dataset, as the `obs` of a store.
+
+    The index is the `dataset_id`. Each column gets the nullable pandas type of its
+    values, so a row that records no value stays null. A column that no row records
+    is left out, and the SDK reads an absent column as a column that records no value.
+    A column with values of more than one type, or with a value that is not a scalar,
+    stops the build.
+    """
+    obs = pd.DataFrame(
+        index=pd.Index(rows["dataset_id"].astype(str), name="dataset_id")
+    )
+    for column in rows.columns:
+        if column in ("dataset_id", catalog.COUNTS, *catalog.INDEXED):
+            continue
+        values = catalog.recorded(rows, column)
+        if all(value is None for value in values):
+            continue
+        dtype = _OBS_DTYPES.get(pd.api.types.infer_dtype(values, skipna=True))
+        if dtype is None:
+            raise TypeError(
+                f"the catalog column {column} does not hold one scalar type, and "
+                "obs holds one value of one type for each dataset"
+            )
+        obs[column] = pd.Series(values, index=obs.index, dtype=dtype)
+    return obs
+
+
+def catalog_parts(
+    rows: pd.DataFrame, counts: pd.DataFrame | None
+) -> tuple[pd.DataFrame, np.ndarray, dict[str, np.ndarray]]:
+    """The catalog rows of one organism, in the parts of its store.
+
+    Return the `obs`, the value set matrix for `obsm`, and the entries of `uns`.
+    `census2_sdk.release` defines the parts. `counts` holds the cell count entries
+    of the catalog, from `catalog.load_counts`, or None for a catalog without cell
+    counts. The store holds each value as a string, which is how the SDK compares
+    it. The labels of one column are in sorted order.
+    """
+    recorded = {c: catalog.recorded(rows, c) for c in catalog.INDEXED}
+    values = {
+        column: {str(v) for cell in cells if cell is not None for v in cell}
+        for column, cells in recorded.items()
+    }
+    entries = None
+    if counts is not None:
+        version_ids = pd.Index(rows["dataset_version_id"].astype(str))
+        owners = counts["dataset_version_id"].astype(str)
+        entries = counts[owners.isin(version_ids).to_numpy()]
+        unknown = sorted(
+            set(entries.columns) - {"dataset_version_id", *release.COUNT_COLUMNS}
+        )
+        if unknown:
+            raise ValueError(f"the cell count entries hold the fields {unknown}")
+        if entries[["is_primary_data", "n_cells"]].isna().to_numpy().any():
+            raise ValueError(
+                "a cell count entry records no is_primary_data or no n_cells"
+            )
+        for column in catalog.COUNTED:
+            if column in entries:
+                # A counted value has a label also when no value set holds it.
+                values[column] |= {str(v) for v in entries[column].dropna().unique()}
+
+    labels = [
+        *catalog.INDEXED,
+        *(release.label(c, v) for c in catalog.INDEXED for v in sorted(values[c])),
+    ]
+    position = {name: i for i, name in enumerate(labels)}
+    sets = np.zeros((len(rows), len(labels)), dtype=bool)
+    for column, cells in recorded.items():
+        for i, cell in enumerate(cells):
+            if cell is not None:
+                held = [position[release.label(column, str(v))] for v in cell]
+                sets[i, [position[column], *held]] = True
+    uns = {release.VALUE_SET_LABELS: np.array(labels, dtype=object)}
+
+    if entries is not None:
+        table = np.full((len(entries), len(release.COUNT_COLUMNS)), -1, dtype=np.int64)
+        named = pd.Index(entries["dataset_version_id"].astype(str))
+        table[:, 0] = version_ids.get_indexer(named)
+        for j, column in enumerate(catalog.COUNTED, start=1):
+            if column in entries:
+                # A null has the code -1, which indexes the -1 at the end.
+                codes, found = pd.factorize(entries[column])
+                held = [position[release.label(column, str(v))] for v in found]
+                table[:, j] = np.array([*held, -1], dtype=np.int64)[codes]
+        table[:, -2] = entries["is_primary_data"].to_numpy(dtype=bool)
+        table[:, -1] = entries["n_cells"].to_numpy(dtype=np.int64)
+        uns[release.CELL_COUNTS] = table
+    return obs_columns(rows), sets, uns
+
+
+def organism_store(
     organism: str,
     rows: pd.DataFrame,
+    counts: pd.DataFrame | None,
     feature_ids: np.ndarray,
     measured: list[np.ndarray],
 ) -> anndata.AnnData:
-    """The presence store of one organism: a row for each store, a column for each gene.
+    """The store of one organism: a row for each store, a column for each gene.
 
     `X` is True where the dataset measured the gene. `var` holds two totals. `nnz` is
     the sum of the per-gene nnz files of the stores. `n_measured_obs` is the sum of
     `n_obs` over the datasets that measured the gene. `feature_ids` and `measured`
     come from `organism_var`, and `measured` holds the flags of each row of `rows`.
     The stores hold the same genes in the same order, so a column names one gene in
-    each store.
+    each store. `obs`, `obsm`, and `uns` hold the catalog rows, from `catalog_parts`.
     """
     # Each sum is at most the cells of the organism, so this limit excludes an overflow.
     if sum(int(n) for n in rows["n_obs"]) > np.iinfo(np.int64).max:
@@ -223,15 +370,14 @@ def presence_store(
     ):
         nnz += gene_nnz(str(uri), str(version_id), flags, int(n_obs))
         n_measured_obs += flags * int(n_obs)
-    obs = pd.DataFrame(
-        {"dataset_version_id": rows["dataset_version_id"].astype(str).to_numpy()},
-        index=pd.Index(rows["dataset_id"].astype(str), name="dataset_id"),
-    )
+    obs, sets, uns = catalog_parts(rows, counts)
     var = pd.DataFrame(
         {"nnz": nnz, "n_measured_obs": n_measured_obs},
         index=pd.Index(feature_ids, name="feature_id"),
     )
-    return anndata.AnnData(X=np.stack(measured), obs=obs, var=var)
+    store = anndata.AnnData(X=np.stack(measured), obs=obs, var=var, uns=uns)
+    store.obsm[release.VALUE_SETS] = sets
+    return store
 
 
 def build(
@@ -240,7 +386,7 @@ def build(
     """Write the release `name` of the live catalog under `releases`.
 
     Return the manifest. The steps follow design 3.3: the catalog snapshot, the
-    presence store of each organism, and then the manifest.
+    store of each organism, and then the manifest.
     """
     _require_name(name, "release name")
     directory = pathlib.Path(releases) / name
@@ -254,14 +400,17 @@ def build(
         raise ValueError(f"{live_catalog}: the live catalog has no rows")
     unnamed = int(frame["organism"].isna().sum())
     if unnamed:
-        # A group step drops these rows, and the presence stores then lack their rows.
+        # A group step drops these rows, and the stores then lack their rows.
         raise ValueError(f"{live_catalog}: {unnamed} rows record no organism")
-    repeated = sorted(
-        {str(d) for d in frame["dataset_id"][frame["dataset_id"].duplicated()]}
-    )
-    if repeated:
-        # The SDK refuses a source that holds a dataset more than one time.
-        raise ValueError(f"{live_catalog}: more than one row names {repeated}")
+    for column in ("dataset_id", "dataset_version_id"):
+        repeated = sorted({str(d) for d in frame[column][frame[column].duplicated()]})
+        if repeated:
+            # The SDK refuses a source that holds a dataset more than one time, and
+            # a cell count entry names its store by the dataset version.
+            raise ValueError(f"{live_catalog}: more than one row names {repeated}")
+    counts = None
+    if catalog.COUNTS in pq.read_schema(io.BytesIO(content)).names:
+        counts = catalog.load_counts(io.BytesIO(content))
     versions = reference_versions(frame)
     for name_of_organism in versions:
         _require_name(name_of_organism, "organism")
@@ -273,7 +422,7 @@ def build(
     for organism, rows in frame.groupby("organism", sort=True):
         uris = [str(uri) for uri in rows["store_uri"]]
         feature_ids, measured = organism_var(str(organism), uris, bucket_clients)
-        store = presence_store(str(organism), rows, feature_ids, measured)
+        store = organism_store(str(organism), rows, counts, feature_ids, measured)
         files |= _write_store(directory, release.store_name(str(organism)), store)
 
     manifest = release.validate_manifest(

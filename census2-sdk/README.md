@@ -61,15 +61,21 @@ releases/2026-09-01/
 
 - `catalog.parquet` is the content that the builder read. The snapshot keeps the `store_uri`
   column, so a release query opens the stores at the same locations.
-- Each presence store is an AnnData, and `anndata.read_zarr` opens it. `obs` has one row for each
-  store of the organism, with the `dataset_id` as the index and the `dataset_version_id` as a
-  column. `var` has one row for each gene, with the `feature_id` as the index. `X` is a dense
-  boolean matrix, and a value is True when the dataset measured the gene.
-- The `var` of a presence store has two columns. `nnz` is the number of cells with a nonzero count
+- The store of an organism is an AnnData, and `anndata.read_zarr` opens it. `obs` has one row for
+  each store of the organism, with the `dataset_id` as the index. `var` has one row for each gene,
+  with the `feature_id` as the index. `X` is a dense boolean matrix, and a value is True when the
+  dataset measured the gene.
+- The store also holds the catalog rows of the organism. Each catalog column with one value for
+  each dataset is a column of `obs`. `obsm["value_sets"]` is a boolean matrix that holds the value
+  sets of the 18 indexed columns, and `uns["value_set_labels"]` names its columns.
+  `uns["cell_counts"]` is an integer matrix with one row for each cell count entry.
+  `census2_sdk.release` defines these parts. Each array of these parts is one chunk, so a reader
+  gets the catalog rows in few requests.
+- The `var` of the store has two columns. `nnz` is the number of cells with a nonzero count
   of the gene. `n_measured_obs` is the number of cells of the datasets that measured the gene. For
   `nnz`, the builder adds the per-gene nnz files that the ingest task writes next to the stores
   (design 3.4). A store without its file stops the build.
-- `manifest.json` pins the snapshot, each file of the presence stores, and the
+- `manifest.json` pins the snapshot, each file of the stores, and the
   `dataset_version_id` of each store. The section "Query a release" lists its fields.
 
 The caller gives the name of the release. The builder writes the manifest last, so a directory with
