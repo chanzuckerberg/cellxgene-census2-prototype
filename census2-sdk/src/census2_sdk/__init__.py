@@ -9,13 +9,18 @@ gene position (design 4.1 to 4.4).
     census = census2_sdk.open_census(sources=["catalog.parquet"])
     adata = census.get_anndata("homo_sapiens", obs_filter={"tissue": "lung"})
 
+A source is a catalog or the manifest of a release. A manifest pins a snapshot of the
+catalog, and the SDK queries that snapshot as it queries a catalog. Thus a release and
+a catalog compose in one call. `census2_sdk.release` defines the manifest.
+
 `obs_filter` maps a catalog column to one value or to a list of values. The SDK selects
 a cell when every column holds one of its values. The columns are the 18 indexed
 columns of design 2.2 and `dataset_id`. A filter grammar is open (design section 8).
 
 The result carries the counts in `X` and the pinned gene reference as `var`. Its `obs`
 has the columns that all selected stores hold. `uns["census2"]` has the sources, the
-number of catalog rows for the organism, and the number of stores opened. The cell
+releases among them, the number of catalog rows for the organism, and the number of
+stores opened. The cell
 key `(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
 `<dataset_id>_<observation_joinid>`. When no cell matches, `get_anndata` returns None.
 
@@ -54,6 +59,8 @@ Each store's `obs` holds `dataset_id`, which the writer adds. The SDK refuses a
 store whose `dataset_id` differs from the dataset of its catalog row.
 """
 
+import hashlib
+import io
 import os
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -69,6 +76,7 @@ from anndata.io import read_elem, sparse_dataset
 
 from census2_sdk import catalog as _catalog
 from census2_sdk import normalize as _normalize
+from census2_sdk import release as _release
 from census2_sdk.catalog import CanonicalFilter, Filter, members, open_store, unrecorded
 from census2_sdk.gene_reference import MEASURED_COLUMN, ORGANISMS
 
@@ -95,8 +103,24 @@ class Census:
     def __init__(self, sources: Sequence[PathLike]) -> None:
         self.sources = [str(s) for s in sources]
         self._counts: pd.DataFrame | None = None
+        # The name of each release among the sources, and the SHA-256 of its manifest.
+        self.releases: dict[str, str] = {}
         # One read per catalog, so that the rows and the counts come from one version.
-        self._contents = [_catalog.read(source) for source in self.sources]
+        self._contents: list[io.BytesIO] = []
+        for source in self.sources:
+            content = _catalog.read(source)
+            # A Parquet file starts with this magic number. Other content must be
+            # a release manifest, and the catalog is then the snapshot that it pins.
+            if not content.getvalue().startswith(b"PAR1"):
+                raw = content.getvalue()
+                manifest, content = _release.open_manifest(source, raw)
+                name = manifest["release"]
+                if name in self.releases:
+                    raise SourceConflict(
+                        f"the release {name!r} occurs in more than one source"
+                    )
+                self.releases[name] = hashlib.sha256(raw).hexdigest()
+            self._contents.append(content)
         frames = []
         for source, content in zip(self.sources, self._contents, strict=True):
             frame = _catalog.load(content)
@@ -159,9 +183,10 @@ class Census:
             raise SourceConflict("the cell key is not unique across the result")
         # Each part carries only the var index. The stores record one reference
         # version and one index, so the first store supplies the var columns.
-        result.var = _read_var(uris[0], bucket_clients)
+        result.var = _read_var(records[0], bucket_clients)
         result.uns["census2"] = {
             "sources": self.sources,
+            "releases": dict(self.releases),
             "stores_in_catalog": int((self.catalog["organism"] == organism).sum()),
             "stores_opened": len(rows),
         }
@@ -197,7 +222,7 @@ class Census:
         bucket_clients = _catalog.clients(rows["store_uri"].astype(str))
 
         def read(row: dict[str, Any]) -> anndata.AnnData:
-            group = open_store(row["store_uri"], bucket_clients)
+            group = _open_row_store(row, bucket_clients)
             return anndata.AnnData(
                 obs=_read_obs(group, row, canonical, column_names)[0]
             )
@@ -227,8 +252,8 @@ class Census:
         if not len(rows):
             raise ValueError(f"the sources hold no store of {organism}")
         _check_reference(rows, ORGANISMS[organism]["version"])
-        uri = str(rows["store_uri"].iloc[0])
-        return _read_var(uri, _catalog.clients([uri]))
+        row = cast("dict[str, Any]", rows.iloc[0].to_dict())
+        return _read_var(row, _catalog.clients([str(row["store_uri"])]))
 
     def get_presence_matrix(
         self, organism: str, *, max_workers: int = 1
@@ -257,7 +282,8 @@ class Census:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             measured = list(
                 pool.map(
-                    lambda uri: _read_measured(uri, len(genes), bucket_clients), uris
+                    lambda row: _read_measured(row, len(genes), bucket_clients),
+                    cast("list[dict[str, Any]]", rows.to_dict("records")),
                 )
             )
         datasets = list(rows["dataset_id"].astype(str))
@@ -318,7 +344,14 @@ class Census:
 
 
 def open_census(sources: Sequence[PathLike]) -> Census:
-    """Open catalogs."""
+    """Open catalogs and release manifests.
+
+    Each source is a catalog or the manifest of a release (design 4.1). For a
+    manifest, the SDK reads the catalog snapshot of the release and checks it against
+    the manifest. A release that fails this check raises `release.ReleaseError`. A
+    source that does not exist raises `FileNotFoundError`. `open_census` opens no
+    store, so a store that does not exist fails the query that reads it.
+    """
     return Census(sources)
 
 
@@ -335,7 +368,7 @@ def _check_composition(rows: pd.DataFrame, pinned: str) -> None:
     _check_reference(rows, pinned)
     if len(rows) < 2:
         return
-    spatial = _recorded(rows, "spatial")
+    spatial = _catalog.recorded(rows, "spatial")
     unknown = [d for d, v in zip(rows["dataset_id"], spatial, strict=True) if v is None]
     if unknown:
         raise SourceConflict(f"no spatial value is recorded for {sorted(unknown)}")
@@ -350,7 +383,7 @@ def _check_reference(rows: pd.DataFrame, pinned: str) -> None:
     none has no summary record that names the reference of its store. A catalog
     without the column records none.
     """
-    recorded = _recorded(rows, "gene_reference_version")
+    recorded = _catalog.recorded(rows, "gene_reference_version")
     missing = sorted(
         str(d) for d, v in zip(rows["dataset_id"], recorded, strict=True) if v is None
     )
@@ -361,16 +394,6 @@ def _check_reference(rows: pd.DataFrame, pinned: str) -> None:
         raise SourceConflict(
             f"gene_reference_version {versions} differs from the pinned {pinned!r}"
         )
-
-
-def _recorded(rows: pd.DataFrame, column: str) -> list[Any]:
-    """One entry per row: the recorded value, or None when the row records none.
-
-    A catalog without the column records none. `unrecorded` gives the rule.
-    """
-    if column not in rows.columns:
-        return [None] * len(rows)
-    return [None if unrecorded(v) else v for v in rows[column]]
 
 
 def _mask(obs: pd.DataFrame, obs_filter: CanonicalFilter) -> np.ndarray:
@@ -447,6 +470,20 @@ def _read_obs(
     return obs[named], keep
 
 
+def _open_row_store(
+    row: dict[str, Any], bucket_clients: _catalog.Clients | None
+) -> zarr.Group:
+    """Open the store of a catalog row. A store that does not exist fails the query (design 4.4)."""
+    try:
+        return open_store(row["store_uri"], bucket_clients)
+    except FileNotFoundError as e:
+        # zarr names only the path, so this error adds the dataset and the source.
+        raise FileNotFoundError(
+            f"{row['store_uri']}: no store for the dataset {row['dataset_id']} "
+            f"of the source {row['source']}"
+        ) from e
+
+
 def _read_store(
     row: dict[str, Any],
     obs_filter: CanonicalFilter,
@@ -460,7 +497,7 @@ def _read_store(
     the layers to calculate from the counts. `bucket_clients` holds the obstore clients
     of the query (`catalog.clients`).
     """
-    group = open_store(row["store_uri"], bucket_clients)
+    group = _open_row_store(row, bucket_clients)
     obs, keep = _read_obs(group, row, obs_filter)
     var_group = group["var"]
     if not isinstance(var_group, zarr.Group):
@@ -480,17 +517,18 @@ def _read_store(
     return anndata.AnnData(X=x, obs=obs, var=var, layers=computed)
 
 
-def _read_var(store_uri: str, bucket_clients: _catalog.Clients) -> pd.DataFrame:
-    """The `var` of one store, without the assayed genes of its own dataset."""
-    var = cast("pd.DataFrame", read_elem(open_store(store_uri, bucket_clients)["var"]))
+def _read_var(row: dict[str, Any], bucket_clients: _catalog.Clients) -> pd.DataFrame:
+    """The `var` of the store of a catalog row, without the assayed genes of its own dataset."""
+    var = cast("pd.DataFrame", read_elem(_open_row_store(row, bucket_clients)["var"]))
     return var.drop(columns=MEASURED_COLUMN, errors="ignore")
 
 
 def _read_measured(
-    store_uri: str, n_genes: int, bucket_clients: _catalog.Clients
+    row: dict[str, Any], n_genes: int, bucket_clients: _catalog.Clients
 ) -> np.ndarray:
-    """The `measured` column of one store: True for each gene that the dataset assayed."""
-    var_group = open_store(store_uri, bucket_clients)["var"]
+    """The `measured` column of the store of a catalog row: True for each assayed gene."""
+    store_uri = str(row["store_uri"])
+    var_group = _open_row_store(row, bucket_clients)["var"]
     if not isinstance(var_group, zarr.Group):
         raise TypeError(f"{store_uri}: var must be an encoded dataframe")
     if MEASURED_COLUMN not in var_group:
