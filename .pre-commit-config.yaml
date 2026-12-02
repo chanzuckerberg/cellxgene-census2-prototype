@@ -1,0 +1,32 @@
+# Local hooks for `prek` or `pre-commit`: the checks of CI. See AGENTS.md, "Python style".
+repos:
+  - repo: local
+    hooks:
+      # Unpinned, as in CI. On each commit, so a configuration or notebook change has a check.
+      - id: ruff-check
+        name: ruff check
+        entry: pipx run ruff check --fix .
+        language: system
+        always_run: true
+        pass_filenames: false
+      - id: ruff-format
+        name: ruff format
+        entry: pipx run ruff format .
+        language: system
+        always_run: true
+        pass_filenames: false
+      # mypy needs the environment of its package, so it runs only when the package changes.
+      # A commit that only deletes files starts no mypy hook, and CI checks that commit.
+      - id: mypy-census2-sdk
+        name: mypy (census2-sdk)
+        entry: sh -c 'cd census2-sdk && mypy'
+        language: system
+        # The SDK tools import the writer.
+        files: ^(census2-sdk|census2-dataset-writer)/
+        pass_filenames: false
+      - id: mypy-census2-dataset-writer
+        name: mypy (census2-dataset-writer)
+        entry: sh -c 'cd census2-dataset-writer && mypy'
+        language: system
+        files: ^census2-dataset-writer/
+        pass_filenames: false
