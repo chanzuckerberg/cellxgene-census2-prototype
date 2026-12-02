@@ -98,11 +98,12 @@ The SDK reads a release through `catalog.read_files`, in threads. It reads the r
 each store and the one file of each array that it needs. It checks each SHA-256 against the
 manifest. It then opens the content from a zarr `MemoryStore`. The consolidated metadata in the root
 `zarr.json` describes each array, so the SDK requests no other `zarr.json`. A chunk that is absent
-from the manifest reads as the fill value, as zarr reads it from a directory. For the 1,258 stores
-of the two organisms, `open_census` reads 22 files (320 KiB), and the first `count_cells` reads 2
-more. On a local disk, this read is slower than the read of the Parquet catalog. `open_census` takes
-63 ms against 7 ms, and with the first count it takes 141 ms against 44 ms. The time on object
-storage is not measured with this code.
+from the manifest reads as the fill value, as zarr reads it from a directory. For the catalog of the
+1,258 stores of the two organisms, `open_census` reads 22 files (344 KiB), and the first
+`count_cells` reads 2 more. On a local disk, this read is slower than the read of the Parquet
+catalog. `open_census` takes 63 ms against 6 ms, and with the first count it takes 144 ms against 45
+ms. The stores of this measurement hold the catalog rows of the corpus and a synthetic presence
+matrix of the size of the corpus. The time on object storage is not measured with this code.
 
 The builder adds the nnz arrays of an organism by position and reads the `feature_id` values from
 the first store. One gene reference version does not prove that the stores hold their genes in one
