@@ -1,59 +1,57 @@
-"""A release: the manifest and the stores that pin the catalog rows of one release.
+"""A release: one directory that fixes the catalog of the Census at one point in time.
 
-A release is a directory that the release builder writes (design 3.3). The directory
-holds one AnnData-Zarr store for each organism, at `store_name`, and the manifest in
-`MANIFEST_NAME`. The release builder writes the manifest last, so a directory with a
-manifest is a complete release.
+The release builder writes the directory (design 3.3). It contains one AnnData-Zarr
+store per organism, at `store_name`, and a manifest, `MANIFEST_NAME`. The manifest is
+the last file written, so a directory with a manifest is a complete release.
 
 `open_census` accepts a manifest as a source (design 4.1). `open_manifest` reads the
-catalog rows of the release from the stores of its organisms and checks them against
-the manifest. The SDK then uses the rows as it uses the rows of a catalog.
+catalog of the release from the organism stores and checks it against the manifest. From
+there the SDK queries a release the same way it queries a catalog.
 
-A release holds one gene reference version for each organism (design 1.5). Thus each
-row must record the version that the manifest gives for its organism. The SDK refuses
-a release with a row that records no version, and the release builder refuses a
-catalog with such a row.
+A release uses one gene reference version per organism, and the manifest lists it
+(design 1.5). Every dataset in the release is expected to carry that version. The SDK
+checks this when it opens a release, and the release builder checks it when it builds
+one.
 
-The store of an organism holds the catalog rows of the organism in three parts:
+Each organism store describes the datasets of that organism in three places:
 
-- `obs` has one row for each dataset, and its index is the `dataset_id`. Each catalog
-  column that holds one value for each dataset is a column of `obs`. A column that no
-  row records is absent.
-- `obsm[VALUE_SETS]` is a boolean matrix with one row for each dataset. It holds the
-  value sets of the columns of `catalog.INDEXED`, and `uns[VALUE_SET_LABELS]` names its
-  columns. The label `<column>\\t<value>` marks the datasets that hold the value, and
-  the label `<column>` marks the datasets that record a value set. The catalog cannot
-  exclude a dataset that records no value set (design 2.2). This dataset thus differs
-  from a dataset with an empty set.
-- `uns[CELL_COUNTS]` is an integer matrix with one row for each cell count entry, and
-  its columns are `COUNT_COLUMNS`. `dataset` is the row of the dataset in `obs`. The
-  column of a counted value holds the position of the label of the value in
-  `uns[VALUE_SET_LABELS]`, or -1 for a null. A catalog without cell counts gives a
-  store without this matrix.
+- `obs` has one row per dataset, indexed by `dataset_id`. Every catalog field with a
+  single value per dataset is a column here. A field that is empty for every dataset
+  is left out.
+- `obsm[VALUE_SETS]` is a boolean matrix with one row per dataset. It records which
+  values each dataset contains for the columns of `catalog.INDEXED`, and
+  `uns[VALUE_SET_LABELS]` names the matrix columns. A `<column>\\t<value>` label marks
+  the datasets that contain that value. A bare `<column>` label marks the datasets
+  whose values for that column are known. A filter on that column keeps a dataset with
+  unknown values, because the catalog excludes a dataset only when it knows the values
+  (design 2.2). The same filter excludes a dataset with a known empty set.
+- `uns[CELL_COUNTS]` is an integer matrix with one row per cell count entry and the
+  columns `COUNT_COLUMNS`. `dataset` is the dataset's row number in `obs`. Each counted
+  column stores the position of the value's label in `uns[VALUE_SET_LABELS]`, and -1
+  stands for a null. The matrix is present when the catalog has cell counts.
 
-The store also holds the schema of the `obs` of the dataset stores of the organism.
-`uns[CELL_OBS_SCHEMA]` is a table with one row for each column of that `obs`, in the
-order of the columns. Its index is the name of the column. Its `type` column is the
-type of the column in the store format: `category`, `bool`, `string`, `int64`, or
-`float64`. The SDK does not read this table.
+`uns[CELL_OBS_SCHEMA]` describes the cell-level `obs` of the dataset stores. It is a
+table with one row per `obs` column, in column order. The index is the column name, and
+`type` is the column type in the store format: `category`, `bool`, `string`, `int64`, or
+`float64`. The table is there for later SDK work, and the SDK does not read it today.
 
-Each array of `obs`, `obsm`, and `uns` is one chunk, which is at most one file of the
-release. zarr writes no file for a chunk that holds only the fill value. The store has
-consolidated metadata, so its root `zarr.json` describes each array. Thus the SDK reads
-the root `zarr.json` and one file for each array that it needs. It reads these files at
-the same time.
+Each array in `obs`, `obsm`, and `uns` is a single chunk, so it is a single file. zarr
+writes that file only when the chunk contains something other than the fill value. The
+store has consolidated metadata, which means the root `zarr.json` describes every array.
+So the SDK reads the root `zarr.json` plus one file per array it needs, all at the same
+time.
 
-`open_manifest` reads `obs` and the value sets. The SDK reads the cell counts when the
-first call of `count_cells` needs them. The SDK does not read `X` or `var`.
+`open_manifest` reads `obs` and the value sets. The SDK reads the cell counts on the
+first call to `count_cells`. It leaves `X` and `var` unread.
 
 The manifest is UTF-8 JSON, and `Manifest` declares its fields. `validate_manifest`
-checks them. The design record reserves the format of the manifest (design section 8),
-so these fields are the format of `MANIFEST_VERSION`.
+checks them. The design record reserves the manifest format (design section 8), so these
+fields are the format of `MANIFEST_VERSION`.
 
-The manifest holds the SHA-256 of each file of the stores, and the SDK checks the
-digest of each file that it reads. The manifest pins the identity of each dataset
-store and not its content. It holds no content digest for a dataset store and no
-`writer_version`, because no store and no catalog row records either value.
+The manifest lists the SHA-256 of every file in the organism stores, and the SDK
+verifies each file it reads. For a dataset store, the manifest fixes the identity only,
+which is the `dataset_version_id`. A content digest and a `writer_version` can join the
+manifest when the stores or the catalog start to record them.
 """
 
 import functools
@@ -204,10 +202,11 @@ def _strings(values: list[Any]) -> list[str | None]:
 
 
 def _part_files(manifest: Manifest, organism: str, parts: Sequence[str]) -> list[str]:
-    """The files of the arrays under `parts` of the store of `organism`.
+    """The files that hold the arrays under `parts` in the `organism` store.
 
-    The manifest lists each file of the store. The root `zarr.json` describes each
-    array, so the SDK reads no other `zarr.json`.
+    The manifest lists every file of the store. The root `zarr.json` already describes
+    each array, so this function returns the chunk files and leaves the other
+    `zarr.json` files out.
     """
     prefixes = tuple(f"{store_name(organism)}/{part}/" for part in parts)
     return [
@@ -220,9 +219,9 @@ def _part_files(manifest: Manifest, organism: str, parts: Sequence[str]) -> list
 def _verified(
     source: str, manifest: Manifest, names: Sequence[str]
 ) -> dict[str, bytes]:
-    """The content of the files `names` of the release, each checked against the manifest.
+    """Read the files `names` of the release and verify each one.
 
-    The SHA-256 of each file must be the digest that the manifest pins for it.
+    A file passes when its SHA-256 equals the digest that the manifest lists for it.
     """
     try:
         contents = catalog.read_files(_directory(source), names)
@@ -242,11 +241,12 @@ def _verified(
 
 
 def _group(organism: str, root: bytes, files: Mapping[str, bytes]) -> zarr.Group:
-    """The store of `organism` as a group that reads the checked content in memory.
+    """The `organism` store as a zarr group that reads the verified content from memory.
 
-    `root` is the content of the root `zarr.json` of the store. `files` holds the
-    content of the other files that a read needs, by their paths in the release. A
-    store without consolidated metadata raises ValueError.
+    `root` is the content of the store's root `zarr.json`. `files` holds the content of
+    the other files that a read needs, keyed by their paths in the release. The store is
+    expected to have consolidated metadata, and zarr raises ValueError when it is
+    absent.
     """
     prefix = f"{store_name(organism)}/"
     buffers: dict[str, zarr.buffer.cpu.Buffer] = {
@@ -260,12 +260,11 @@ def _group(organism: str, root: bytes, files: Mapping[str, bytes]) -> zarr.Group
 
 
 def _rows(group: zarr.Group) -> tuple[pd.DataFrame, list[str]]:
-    """The catalog rows of one store, as `catalog.load` gives them, and the labels.
+    """The catalog of one organism store, as `catalog.load` returns it, and the labels.
 
-    `obs` supplies the columns with one value for each dataset. The value set
-    matrix supplies each column of `catalog.INDEXED`. A cell is an array of the values
-    that the dataset holds, in sorted order. A cell is None for a dataset that records
-    no value set.
+    `obs` supplies the columns with a single value per dataset. The value set matrix
+    supplies each column of `catalog.INDEXED`. For each dataset, the cell is the sorted
+    array of its values, or None when the values are unknown.
     """
     obs = read_elem(group["obs"])
     if not isinstance(obs, pd.DataFrame):
@@ -296,7 +295,8 @@ def _rows(group: zarr.Group) -> tuple[pd.DataFrame, list[str]]:
         datasets, picked = np.nonzero(sets[:, positions])
         ends = np.cumsum(np.bincount(datasets, minlength=len(obs)))
         cells = np.split(values[picked], ends[:-1])
-        # A store without the flag column of `column` records no value set for it.
+        # Without a flag column for `column`, its values count as unknown for every
+        # dataset.
         recorded = sets[:, flags[column]] if column in flags else [False] * len(obs)
         frame[column] = pd.Series(
             [cell if has else None for cell, has in zip(cells, recorded, strict=True)],
@@ -308,10 +308,11 @@ def _rows(group: zarr.Group) -> tuple[pd.DataFrame, list[str]]:
 def _counts(
     group: zarr.Group, labels: Sequence[str], version_ids: np.ndarray
 ) -> pd.DataFrame:
-    """The cell count entries of one store, as `catalog.load_counts` gives them.
+    """The cell count entries of one organism store, as `catalog.load_counts` returns them.
 
-    A store without the cell count matrix raises ValueError, as a catalog without
-    the `cell_counts` column does.
+    The function expects the cell count matrix in the store. When the matrix is absent
+    it raises ValueError, the same error that `catalog.load_counts` raises for a catalog
+    with no `cell_counts` column.
     """
     path = f"uns/{CELL_COUNTS}"
     if path not in group:
@@ -352,9 +353,9 @@ def _counts(
     return frame
 
 
-# `open_manifest` keeps three values of the store of each organism for the read of the
-# cell counts. The values are the content of the root `zarr.json`, the labels, and the
-# `dataset_version_id` values.
+# What `open_manifest` keeps per organism so that the cell counts can be read later. It
+# keeps the content of the root `zarr.json`, the labels, and the `dataset_version_id` of
+# each dataset.
 _Kept = dict[str, tuple[bytes, list[str], np.ndarray]]
 
 
@@ -378,19 +379,25 @@ def _read_counts(source: str, manifest: Manifest, kept: _Kept) -> pd.DataFrame:
 def open_manifest(
     source: str, raw: bytes
 ) -> tuple[Manifest, pd.DataFrame, Callable[[], pd.DataFrame]]:
-    """The manifest in `raw`, the catalog rows that it pins, and a read of the cell counts.
+    """Open the release that the manifest in `raw` describes.
 
-    `raw` is the content of `source`. The rows come from the store of each organism
-    in the directory of `source`, as `catalog.load` gives the rows of a catalog. The
-    third value is a function that reads the cell count entries, as
-    `catalog.load_counts` gives them.
+    Return three things: the manifest, the catalog of the release as a frame, and a
+    function that reads the cell counts. `raw` is the content of `source`. The frame has
+    the form that `catalog.load` returns, and the function returns the form of
+    `catalog.load_counts`. Both come from the organism stores in the directory of
+    `source`.
 
-    The manifest must pin one store for each organism that it names, and no other
-    store. The SHA-256 of each file that the SDK reads must be the digest in the
-    manifest. Each store must hold the catalog rows of its organism, and the rows
-    must name the stores of the manifest. The rows of each organism must record the
-    one gene reference version that the manifest gives for that organism. Each
-    failure raises `ReleaseError`, and the message names `source`.
+    The function expects a consistent release:
+
+    - The manifest lists exactly one store for each organism that it names.
+    - Every file that the SDK reads has the SHA-256 that the manifest lists.
+    - Each organism store describes the datasets of its own organism.
+    - The datasets in the stores are the datasets that the manifest lists.
+    - Every dataset carries the gene reference version that the manifest lists for its
+      organism.
+
+    A release that breaks one of these expectations raises `ReleaseError`, and the
+    message names `source`.
     """
     try:
         manifest = validate_manifest(json.loads(raw))
@@ -434,9 +441,9 @@ def open_manifest(
         raise ReleaseError(
             f"{source}: the rows of the release are not the stores of the manifest"
         )
-    # A row that records no version gives None, which no manifest holds. The SDK
-    # compares each other value as a string, because the release builder writes it as a
-    # string into the manifest.
+    # The versions are compared as strings, because the release builder writes them into
+    # the manifest as strings. A dataset with a missing version shows up as None and
+    # fails the comparison.
     found: dict[str | None, set[str | None]] = {}
     for organism_of_row, version in zip(
         _strings(catalog.recorded(frame, "organism")),

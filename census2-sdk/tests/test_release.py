@@ -258,7 +258,7 @@ def test_a_pinned_store_that_holds_no_catalog_rows_is_refused(
         name = release.store_name("homo_sapiens") + "/zarr.json"
         files[name] = hashlib.sha256(content).hexdigest()
     if fault == "no labels":
-        # The manifest of a store without this array pins no file of the array.
+        # A manifest lists files only for arrays that exist, so the label files leave it.
         files = {n: d for n, d in files.items() if release.VALUE_SET_LABELS not in n}
     if fault == "obs is an array":
         group = zarr.open_group(store, mode="r+", use_consolidated=False)
@@ -641,7 +641,7 @@ def test_the_store_holds_the_value_sets(live: dict[str, Path]) -> None:
     assert sets["tissue\tkidney"] == [False, False, True]
     assert sets["disease\tnormal ||  flu"] == [False, True, False]
     assert sets["tissue"] == [True, True, True]
-    # The fixture stores hold no `cell_type`, so no row records a value set for it.
+    # `cell_type` is absent from the fixture stores, so its values are unknown.
     assert sets["cell_type"] == [False, False, False]
     assert not [name for name in sets if name.startswith("cell_type\t")]
     # The column names come first, and the values of one column are in sorted order.
@@ -660,7 +660,7 @@ def test_a_row_without_a_value_set_differs_from_an_empty_set(
     assert list(sets["tissue"]) == [False, True, True]
     assert list(sets["tissue\tlung"]) == [False, False, True]
     assert [name for name in sets if name.startswith("tissue\t")] == ["tissue\tlung"]
-    # A catalog without cell counts gives no count matrix.
+    # The builder writes the count matrix only when the catalog has cell counts.
     assert release.CELL_COUNTS not in uns
 
 

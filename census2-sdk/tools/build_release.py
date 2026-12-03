@@ -11,39 +11,39 @@ The builder writes the directory `<releases>/<name>/`, on the local file system:
     census/<organism>.zarr        one AnnData-Zarr store for each organism
     manifest.json                 the last write
 
-The builder reads the live catalog one time, and it derives each file of the release
-from that content. The release holds no copy of the Parquet file, because the stores
-hold the catalog rows. The live catalog and the stores can be remote. A remote location
-needs the `s3` extra and credentials in the environment.
+The builder reads the live catalog once and derives every file of the release from that
+content. The catalog itself goes into the organism stores, so they replace the Parquet
+file in a release. The live catalog and the dataset stores can be remote. A remote
+location needs the `s3` extra and credentials in the environment.
 
 The store of an organism is an AnnData that `anndata.read_zarr` opens. `obs` has one row
-for each store of the organism, and the index is the `dataset_id`. `var` has one row for
-each gene of the organism, and the index is the `feature_id`.
+per dataset of the organism, indexed by `dataset_id`. `var` has one row per gene of the
+organism, indexed by `feature_id`.
 
 `X` is a dense boolean matrix. A value is True when the dataset measured the gene, from
 the `measured` column of the store's `var`. The builder reads `var` and no expression
 data.
 
-The store also holds the catalog rows of the organism, in `obs`, `obsm`, and `uns`, and
-`census2_sdk.release` defines these parts. A catalog column with one value for each
-dataset is a column of `obs`. The value sets of the 18 indexed columns are one boolean
-matrix, and the cell counts are one integer matrix. The builder writes each array of
-these parts as one chunk, so the SDK gets the catalog rows in few requests. The number
-of requests sets the read time on object storage.
+The store also carries the catalog for the organism, in `obs`, `obsm`, and `uns`.
+`census2_sdk.release` describes the layout. Fields with one value per dataset are
+columns of `obs`. The value sets of the 18 indexed columns are one boolean matrix, and
+the cell counts are one integer matrix. The builder writes each of these arrays as a
+single chunk, because the number of requests sets the read time on object storage.
 
 `var` has two columns. `nnz` is the number of cells with a nonzero count of the gene.
 The builder adds the per-gene nnz files that the writer makes next to the stores
 (design 3.4). `n_measured_obs` is the number of cells of the datasets that measured
 the gene. A store without its file stops the build.
 
-The store holds the schema of the cell `obs` of the organism in `uns`. The schema is the
-name and the type of each column of the `obs` of a dataset store, in order. The builder
-reads the schema from the metadata of each store when it opens the store to read `var`.
-It reads no cell value of `obs`.
+The store also records the schema of the cell-level `obs`. The schema lists the name and
+type of each `obs` column of a dataset store, in column order. The builder reads the
+schema from each dataset store's metadata, in the same pass that reads `var`. The
+metadata is all it needs, so the `obs` values stay unread.
 
-The stores of one organism must hold the same columns with the same types, in the same
-order. The builder stops at a store that differs from the first store. It also stops at
-a column whose form is no type of the store format.
+The builder expects every dataset store of an organism to have the same `obs` columns,
+with the same types, in the same order. It compares each store with the first one and
+stops the build at a mismatch. It also expects every column to be one of the store
+format's types.
 
 A column of `X` names one gene in each store only when the stores hold the same genes
 in the same order. The builder also adds the nnz arrays by position. Thus the builder
@@ -154,9 +154,10 @@ def _write_store(
 def reference_versions(frame: pd.DataFrame) -> dict[str, str]:
     """The gene reference version of each organism of the catalog (design 1.5).
 
-    A release holds one version for each organism. The builder refuses an organism
-    whose rows record two versions, or a row that records none. `open_manifest` of
-    the SDK applies the same rule to the rows of a release.
+    A release uses one version per organism. The builder expects every dataset of an
+    organism to carry the same version. A dataset with another version, or with none,
+    stops the build. `open_manifest` of the SDK applies the same check when it opens a
+    release.
     """
     versions: dict[str, str] = {}
     for organism, rows in frame.groupby("organism", sort=True):
@@ -172,11 +173,12 @@ def reference_versions(frame: pd.DataFrame) -> dict[str, str]:
 
 
 def obs_schema(store_uri: str, obs: zarr.Group) -> ObsSchema:
-    """The columns of the `obs` of one store, in order, each with its type.
+    """The columns of the `obs` of one dataset store, in order, each with its type.
 
     The type is a value of `census2_dataset_writer.ColType`, which the store format
-    defines. The function reads the metadata of each column and no cell value. A
-    column in a form that is no type of the store format stops the build.
+    defines. The function reads the metadata of each column and leaves the cell values
+    unread. It expects every column to be one of these types, and any other form stops
+    the build.
     """
     schema: ObsSchema = []
     for name in cast("list[str]", obs.attrs["column-order"]):
@@ -222,17 +224,17 @@ def read_store(
 def organism_stores(
     organism: str, uris: list[str], bucket_clients: catalog.Clients
 ) -> tuple[np.ndarray, list[np.ndarray], ObsSchema]:
-    """The gene identifiers of one organism, the `measured` flags of each store, and the `obs` schema.
+    """The gene identifiers, the `measured` flags, and the `obs` schema of one organism.
 
-    The stores of one organism must hold the same genes in the same order. A position
-    in `var` then names one gene in each store (design 1.5). One gene reference
-    version does not prove that order. Thus the function compares the
-    identifiers of each store with those of the first store, and it refuses a store
-    that differs. It keeps the identifiers of the first store only.
+    The dataset stores of one organism are expected to hold the same genes in the same
+    order. A position in `var` then names one gene in each store (design 1.5). One gene
+    reference version does not prove that order. So the function compares each store's
+    identifiers with the first store's, and a mismatch stops the build. It keeps the
+    identifiers of the first store only.
 
-    The stores must also hold the same `obs` columns with the same types, in the
-    same order. The schema of the first store is then the schema of the organism,
-    and the function refuses a store that differs.
+    The stores are also expected to share one `obs` schema: the same columns, with the
+    same types, in the same order. The first store's schema becomes the schema of the
+    organism, and a store with a different schema stops the build.
     """
     feature_ids, flags, schema = read_store(uris[0], bucket_clients)
     measured = [flags]
@@ -299,11 +301,11 @@ _OBS_DTYPES = {
 def obs_columns(rows: pd.DataFrame) -> pd.DataFrame:
     """The catalog columns that hold one value for each dataset, as the `obs` of a store.
 
-    The index is the `dataset_id`. Each column gets the nullable pandas type of its
-    values, so a row that records no value stays null. The function leaves out a column
-    that no row records, and the SDK reads an absent column as a column that records no
-    value. A column with values of more than one type, or with a value that is not a
-    scalar, stops the build.
+    The index is the `dataset_id`. Each column gets the nullable pandas type that fits
+    its values, so a missing value stays null. A column that is empty for every dataset
+    is left out, and the SDK treats a missing column as empty. The function expects one
+    scalar type per column. A column with mixed types or with list values stops the
+    build.
     """
     obs = pd.DataFrame(
         index=pd.Index(rows["dataset_id"].astype(str), name="dataset_id")
@@ -460,8 +462,8 @@ def build(
     for column in ("dataset_id", "dataset_version_id"):
         repeated = sorted({str(d) for d in frame[column][frame[column].duplicated()]})
         if repeated:
-            # The SDK refuses a source that holds a dataset more than one time, and a
-            # cell count entry names its store by the `dataset_version_id`.
+            # Each dataset is expected once. The SDK requires unique datasets in a
+            # source, and a cell count entry finds its dataset by `dataset_version_id`.
             raise ValueError(f"{live_catalog}: more than one row names {repeated}")
     counts = None
     if catalog.COUNTS in pq.read_schema(io.BytesIO(content)).names:
