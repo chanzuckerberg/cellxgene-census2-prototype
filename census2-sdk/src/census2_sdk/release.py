@@ -142,6 +142,15 @@ def _name(value: object) -> bool:
     return isinstance(value, str) and bool(value)
 
 
+def _path_in_release(value: object) -> bool:
+    """True for a relative path of plain names, which stays inside the release directory."""
+    return (
+        isinstance(value, str)
+        and "\\" not in value
+        and all(part not in ("", ".", "..") for part in value.split("/"))
+    )
+
+
 def validate_manifest(obj: object) -> Manifest:
     """Return `obj` as a manifest, or raise `ReleaseError` with the cause.
 
@@ -183,18 +192,25 @@ def validate_manifest(obj: object) -> Manifest:
         )
     files = obj["files"]
     if not isinstance(files, dict) or not all(
-        _name(path) and isinstance(digest, str) and _SHA256.fullmatch(digest)
+        _path_in_release(path) and isinstance(digest, str) and _SHA256.fullmatch(digest)
         for path, digest in files.items()
     ):
-        raise ReleaseError("manifest files must map each path to a SHA-256 in hex")
+        raise ReleaseError(
+            "manifest files must map each path in the release directory to a SHA-256 "
+            "in hex"
+        )
     return cast("Manifest", obj)
 
 
 def _directory(source: str) -> str:
-    """The directory of the manifest `source`."""
+    """The directory of the manifest `source`.
+
+    A local directory comes back as an absolute path, so a later read finds the
+    release from any working directory.
+    """
     if catalog.is_remote(source):
         return source.rpartition("/")[0]
-    return str(pathlib.Path(source).parent)
+    return str(pathlib.Path(source).absolute().parent)
 
 
 def _strings(values: list[Any]) -> list[str | None]:
@@ -217,14 +233,14 @@ def _part_files(manifest: Manifest, organism: str, parts: Sequence[str]) -> list
 
 
 def _verified(
-    source: str, manifest: Manifest, names: Sequence[str]
+    source: str, directory: str, manifest: Manifest, names: Sequence[str]
 ) -> dict[str, bytes]:
     """Read the files `names` of the release and verify each one.
 
     A file passes when its SHA-256 equals the digest that the manifest lists for it.
     """
     try:
-        contents = catalog.read_files(_directory(source), names)
+        contents = catalog.read_files(directory, names)
     except FileNotFoundError as e:
         raise ReleaseError(
             f"{source}: the release lacks a file that the manifest pins: {e}"
@@ -359,13 +375,15 @@ def _counts(
 _Kept = dict[str, tuple[bytes, list[str], np.ndarray]]
 
 
-def _read_counts(source: str, manifest: Manifest, kept: _Kept) -> pd.DataFrame:
+def _read_counts(
+    source: str, directory: str, manifest: Manifest, kept: _Kept
+) -> pd.DataFrame:
     """The cell count entries of the release, from the store of each organism."""
     part = (f"uns/{CELL_COUNTS}",)
     names = [
         name for organism in kept for name in _part_files(manifest, organism, part)
     ]
-    contents = _verified(source, manifest, names)
+    contents = _verified(source, directory, manifest, names)
     frames = []
     for organism, (root, labels, version_ids) in kept.items():
         try:
@@ -413,10 +431,12 @@ def open_manifest(
             f"{source}: the manifest gives the gene reference versions {versions}, "
             f"and it pins the stores {pinned}"
         )
+    # The directory is fixed here, so the later read of the cell counts uses it too.
+    directory = _directory(source)
     names = list(roots.values())
     for organism in versions:
         names += _part_files(manifest, organism, _ROW_PARTS)
-    contents = _verified(source, manifest, names)
+    contents = _verified(source, directory, manifest, names)
 
     frames = []
     kept: _Kept = {}
@@ -457,4 +477,5 @@ def open_manifest(
             f"{source}: the rows of the release record the gene reference versions "
             f"{listing}, and the manifest gives {versions}"
         )
-    return manifest, frame, functools.partial(_read_counts, source, manifest, kept)
+    count_read = functools.partial(_read_counts, source, directory, manifest, kept)
+    return manifest, frame, count_read

@@ -184,6 +184,8 @@ def test_validate_manifest_returns_a_good_manifest(live: dict[str, Path]) -> Non
         ({"stores": ["v-ds-a"]}, "stores"),
         ({"files": {"census/homo_sapiens.zarr/zarr.json": "abc"}}, "SHA-256"),
         ({"files": {}}, r"pins the stores \[\]"),
+        ({"files": {"census/h.zarr/obs/../../../x": "0" * 64}}, "path in the release"),
+        ({"files": {"/etc/hosts": "0" * 64}}, "path in the release"),
         ({"writer_version": 1}, r"unknown \['writer_version'\]"),
     ],
 )
@@ -497,6 +499,17 @@ def test_a_release_at_a_remote_location_is_read_through_obstore(
     with pytest.raises(release.ReleaseError, match="lacks a file") as error:
         census2_sdk.open_census([manifest.as_uri()])
     assert manifest.as_uri() in str(error.value)
+
+
+def test_the_first_count_works_from_another_working_directory(
+    live: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The caller opens a release by a relative path and then changes the directory."""
+    manifest = built(live) / release.MANIFEST_NAME
+    monkeypatch.chdir(manifest.parent)
+    census = census2_sdk.open_census([release.MANIFEST_NAME])
+    monkeypatch.chdir(tmp_path)
+    assert census.count_cells("homo_sapiens") == 75
 
 
 def test_a_changed_file_of_the_cell_counts_fails_the_count(
