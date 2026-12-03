@@ -50,14 +50,15 @@ and the parts of the organism stores in `census2_sdk.release`. The writer define
 `measured` column and the name of the per-gene nnz file. The SDK and the writer do not import each
 other, and neither imports the release builder.
 
-The builder reads the live catalog one time with `catalog.read`. The catalog rows and the cell
-counts of the organism stores and the manifest come from that content, and thus from one catalog
-version. The release holds no copy of the Parquet file.
+The builder reads the live catalog once, with `catalog.read`. The catalog and the cell counts in the
+organism stores, and the manifest, are derived from that content, so they describe one catalog
+version. The catalog itself goes into the organism stores, which replace the Parquet file in a
+release.
 
-The builder writes the manifest last, under another name, and then renames it. Thus `manifest.json`
-is complete when it exists. A build that stops leaves a directory without a manifest, which
-`open_census` does not open. The builder refuses a directory that exists, so a release holds no file
-of a previous build.
+The builder writes the manifest last, under another name, and then renames it. So `manifest.json` is
+complete whenever it exists. A build that stops leaves a directory without a manifest, and
+`open_census` opens only a directory with one. The builder expects a new directory for every
+release, so every file in a release comes from one build.
 
 `open_census` finds a manifest by the content of the source. A Parquet file starts with `PAR1`, and
 other content must be a manifest. The name of the file has no effect.
@@ -66,52 +67,56 @@ The manifest pins the identity of each store. It records no `writer_version` and
 of a store, because no store and no catalog row records either value. A store that changes at its
 location after the build changes the result of a release query.
 
-The builder makes one store for each organism. `X` is the presence matrix, and `var` holds the gene
-totals. The builder does not divide the datasets by the `spatial` column of the catalog. Thus the
-store of an organism covers its spatial and its non-spatial stores.
+The builder makes one store per organism. `X` is the presence matrix, and `var` holds the gene
+totals. Spatial and non-spatial datasets of an organism share that store, because the builder groups
+by organism only.
 
 The store of an organism is an AnnData-Zarr store, so it is many files. The manifest lists the
-SHA-256 of each file. `X` is a dense boolean matrix. About half of the values of the human datasets
-are True, so a sparse matrix is larger.
+SHA-256 of each file. `X` is a dense boolean matrix, because about half of the values of the human
+datasets are True, which makes a sparse matrix larger.
 
-The store also holds the catalog rows of the organism, in `obs`, `obsm`, and `uns`. AnnData writes
-no list in a cell of `obs`, so `obs` holds only the catalog columns with one value for each dataset.
-The value sets of the 18 indexed columns are one boolean matrix in `obsm`. The cell counts are one
-integer matrix in `uns`. A counted value is the position of its label, and a null is -1.
+The store also carries the catalog of the organism, in `obs`, `obsm`, and `uns`. An `obs` cell in
+AnnData takes a single value, so `obs` holds the catalog fields with one value per dataset. The
+value sets of the 18 indexed columns are one boolean matrix in `obsm`. The cell counts are one
+integer matrix in `uns`. A counted value is stored as the position of its label, and -1 stands for a
+null.
 
-The matrix of the value sets has one column for each value and one flag column for each indexed
-column. The flag is True when the row records a value set. Without the flag, a row that records no
-value set reads as a row with an empty set. The catalog then excludes a dataset that it must keep
-(design 2.2).
+The value set matrix has one column per value and one flag column per indexed column. The flag is
+True when the dataset's values for that column are known. The flag lets the catalog tell unknown
+values from a known empty set. A filter on that column keeps a dataset with unknown values and
+excludes a dataset with a known empty set (design 2.2).
 
-The store is also the place of the schema of the cell `obs`. `uns["cell_obs_schema"]` lists the name
-and the type of each `obs` column of a dataset store, in order. The types are the values of
-`census2_dataset_writer.ColType`, the column types of the store format. No SDK call reads the table.
+The store is also the home of the cell-level `obs` schema. `uns["cell_obs_schema"]` lists the name
+and type of each `obs` column of a dataset store, in column order. The types are the values of
+`census2_dataset_writer.ColType`, the column types of the store format. The table is there for later
+SDK work.
 
-The builder takes the schema from the anndata encoding of each column in the store metadata, and it
-reads no cell value. It compares the schema of each store with that of the first store, as it
-compares the genes. A store with consolidated metadata supplies this metadata when the builder opens
-the store, so the check adds no request.
+The builder takes the schema from the anndata encoding of each column, which is in the store
+metadata, so the cell values stay unread. It compares each store's schema with the first store's,
+the same way it compares the genes. A store with consolidated metadata hands over this metadata when
+the builder opens it, so the check costs no extra request.
 
-On object storage, the number of requests sets the time of a read. Thus the builder writes each
-array of `obs`, `obsm`, and `uns` as one chunk, through `anndata.experimental.write_dispatched`,
-because `write_zarr` sets the chunks of `X` only. It keeps a string column as one string array.
-`write_zarr` makes it a categorical, which is two arrays.
+On object storage, the number of requests sets the time of a read. So the builder writes each array
+of `obs`, `obsm`, and `uns` as a single chunk. It does this through
+`anndata.experimental.write_dispatched`, because `write_zarr` sets the chunks of `X` only. A string
+column stays one string array, where `write_zarr` makes it a categorical with two arrays.
 
 The SDK reads a release through `catalog.read_files`, in threads. It reads the root `zarr.json` of
-each store and the one file of each array that it needs. It checks each SHA-256 against the
-manifest. It then opens the content from a zarr `MemoryStore`. The consolidated metadata in the root
-`zarr.json` describes each array, so the SDK requests no other `zarr.json`.
+each organism store and one file per array that it needs. It verifies the SHA-256 of each file
+against the manifest and then opens the content from a zarr `MemoryStore`. The consolidated metadata
+in the root `zarr.json` describes every array, so the root is the only `zarr.json` that the SDK
+requests.
 
-zarr writes no file for a chunk that holds only the fill value, such as the mask of a column without
-a null. Thus the manifest lists no file for such a chunk. The SDK reads a chunk that the manifest
-does not list as the fill value, as zarr reads an absent chunk from a directory.
+zarr writes a chunk file only when the chunk holds something other than the fill value. The mask of
+a column that is all non-null gets no file, for example, and the manifest lists the files that
+exist. The SDK reads a chunk that is absent from the manifest as the fill value, as zarr does for a
+missing chunk.
 
 For the 1,258 stores of the two organisms, `open_census` reads 22 files (344 KiB), and the first
 `count_cells` reads 2 more. On a local disk, this read is slower than the read of the Parquet
 catalog. `open_census` takes 63 ms against 6 ms, and with the first count it takes 144 ms against 45
-ms. The stores of this measurement hold the catalog rows of the corpus and a synthetic presence
-matrix of the size of the corpus. No run measured the time on object storage with this code.
+ms. The stores in this measurement hold the real catalog and a synthetic presence matrix at corpus
+dimensions. The read on object storage is still to be timed with this code.
 
 The builder adds the nnz arrays of an organism by position and reads the `feature_id` values from
 the first store. One gene reference version does not prove that the stores hold their genes in one
