@@ -9,9 +9,9 @@ gene position (design 4.1 to 4.4).
     census = census2_sdk.open_census(sources=["catalog.parquet"])
     adata = census.get_anndata("homo_sapiens", obs_filter={"tissue": "lung"})
 
-A source is a catalog or the manifest of a release. A release holds the catalog rows
-that the manifest pins, and the SDK queries those rows as it queries a catalog. Thus a
-release and a catalog compose in one call. `census2_sdk.release` defines the release.
+A source is a catalog or the manifest of a release. A release carries its own catalog,
+and the SDK queries it the same way it queries a catalog. So a release and a catalog
+compose in one call. `census2_sdk.release` describes a release.
 
 `obs_filter` maps a catalog column to one value or to a list of values. The SDK selects
 a cell when every column holds one of its values. The columns are the 18 indexed
@@ -111,11 +111,12 @@ class Census:
         for source in self.sources:
             content = _catalog.read(source)
             count_read: Callable[[], pd.DataFrame]
-            # A Parquet file starts with this magic number. Other content must be
-            # a release manifest, and the rows are then the rows that it pins.
+            # A Parquet file starts with this magic number. Other content is expected to
+            # be a release manifest, and the catalog then comes from the release.
             if content.getvalue().startswith(b"PAR1"):
-                # The SDK reads a catalog one time, so that the rows and the counts come
-                # from one version. A release pins each file that the SDK reads.
+                # The SDK reads a catalog once, so the datasets and the counts come from
+                # one version. For a release, the manifest fixes every file that the SDK
+                # reads.
                 frame = _catalog.load(content)
                 count_read = functools.partial(_catalog.load_counts, content)
             else:
@@ -352,11 +353,10 @@ class Census:
 def open_census(sources: Sequence[PathLike]) -> Census:
     """Open catalogs and release manifests.
 
-    Each source is a catalog or the manifest of a release (design 4.1). For a
-    manifest, the SDK reads the catalog rows of the release from the store of each
-    organism and checks them against the manifest. A release that fails this check
-    raises `release.ReleaseError`. A
-    source that does not exist raises `FileNotFoundError`. `open_census` opens no
+    Each source is a catalog or the manifest of a release (design 4.1). For a manifest,
+    the SDK reads the catalog of the release from the organism stores and checks it
+    against the manifest. A release that fails the check raises `release.ReleaseError`.
+    A source that does not exist raises `FileNotFoundError`. `open_census` opens no
     store, so a store that does not exist fails the query that reads it.
     """
     return Census(sources)

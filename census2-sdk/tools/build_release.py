@@ -329,7 +329,7 @@ def obs_columns(rows: pd.DataFrame) -> pd.DataFrame:
 def catalog_parts(
     rows: pd.DataFrame, counts: pd.DataFrame | None
 ) -> tuple[pd.DataFrame, np.ndarray, dict[str, np.ndarray]]:
-    """The catalog rows of one organism, in the parts of its store.
+    """The catalog of one organism, split into the parts of its store.
 
     Return the `obs`, the value set matrix for `obsm`, and the entries of `uns`.
     `census2_sdk.release` defines the parts. `counts` holds the cell count entries of
@@ -358,7 +358,8 @@ def catalog_parts(
             )
         for column in catalog.COUNTED:
             if column in entries:
-                # A counted value has a label also when no value set holds it.
+                # Every counted value gets a label, including a value that is absent
+                # from the value sets.
                 values[column] |= {str(v) for v in entries[column].dropna().unique()}
 
     labels = [
@@ -457,7 +458,8 @@ def build(
         raise ValueError(f"{live_catalog}: the live catalog has no rows")
     unnamed = int(frame["organism"].isna().sum())
     if unnamed:
-        # A group step drops these rows, and the stores then lack their rows.
+        # A group step drops these datasets, and they then go missing from the organism
+        # stores.
         raise ValueError(f"{live_catalog}: {unnamed} rows record no organism")
     for column in ("dataset_id", "dataset_version_id"):
         repeated = sorted({str(d) for d in frame[column][frame[column].duplicated()]})

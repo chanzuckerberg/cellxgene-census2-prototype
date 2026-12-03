@@ -1,11 +1,11 @@
 """Tests for a release: the manifest as a source, and the release builder.
 
 No network, no AWS. The fixture writes three small stores and their live catalog, as
-`test_sdk` does, and the per-gene nnz file next to each store, as the ingest task
-does. The tests of the manifest make a release directory by hand: the store of each
-organism with the catalog rows only, and a manifest. They use the functions of the
-release builder that make and write the catalog parts, and not its `build`. The tests
-of the release builder run `tools/build_release.py` on the fixture.
+`test_sdk` does, and the per-gene nnz file next to each store, as the ingest task does.
+The manifest tests make a release directory by hand: one store per organism that carries
+the catalog, and a manifest. They use the release builder's functions for the catalog
+parts and leave its `build` to the builder tests. The tests of the release builder run
+`tools/build_release.py` on the fixture.
 """
 
 import hashlib
@@ -67,9 +67,9 @@ def live(tmp_path: Path) -> dict[str, Path]:
 def write_stores(
     directory: Path, frame: pd.DataFrame, counts: pd.DataFrame | None
 ) -> dict[str, str]:
-    """Write the store of each organism of `frame`, with the catalog parts only.
+    """Write one store per organism of `frame`, with the catalog parts only.
 
-    Return the SHA-256 of each file, as the manifest holds them.
+    Return the SHA-256 of each file, in the form that the manifest lists them.
     """
     files: dict[str, str] = {}
     for organism, rows in frame.groupby("organism", sort=True):
@@ -82,7 +82,7 @@ def write_stores(
 
 
 def good_manifest(frame: pd.DataFrame, files: dict[str, str]) -> dict[str, Any]:
-    """The manifest of a release with the rows of `frame` and the files `files`."""
+    """The manifest of a release that has the datasets of `frame` and the files `files`."""
     return {
         "version": release.MANIFEST_VERSION,
         "release": NAME,
@@ -239,7 +239,7 @@ def test_a_changed_file_of_a_store_is_refused(live: dict[str, Path]) -> None:
 def test_a_pinned_store_that_holds_no_catalog_rows_is_refused(
     live: dict[str, Path], fault: str
 ) -> None:
-    """The manifest pins the content, so each digest is right and the content is not."""
+    """The manifest lists the right digest for every file, and the content itself is wrong."""
     directory = live["catalog"].parent / "releases" / NAME
     frame = catalog.load(live["catalog"])
     rows = frame.drop(columns="dataset_version_id") if fault == "no column" else frame
@@ -258,7 +258,7 @@ def test_a_pinned_store_that_holds_no_catalog_rows_is_refused(
         name = release.store_name("homo_sapiens") + "/zarr.json"
         files[name] = hashlib.sha256(content).hexdigest()
     if fault == "no labels":
-        # A manifest lists files only for arrays that exist, so the label files leave it.
+        # A manifest lists files only for arrays that exist, so this case removes the label files.
         files = {n: d for n, d in files.items() if release.VALUE_SET_LABELS not in n}
     if fault == "obs is an array":
         group = zarr.open_group(store, mode="r+", use_consolidated=False)
@@ -296,7 +296,7 @@ def test_a_pinned_store_that_holds_no_catalog_rows_is_refused(
 def test_a_manifest_with_other_reference_versions_is_refused(
     live: dict[str, Path], versions: dict[str, str], message: str
 ) -> None:
-    """The release holds the store of `homo_sapiens`, whose rows record `GENCODE v48`."""
+    """The release has the `homo_sapiens` store, and its datasets carry `GENCODE v48`."""
     manifest = make_release(live, gene_reference_version=versions)
     with pytest.raises(release.ReleaseError, match=message) as error:
         census2_sdk.open_census([manifest])
@@ -403,7 +403,7 @@ def test_the_release_holds_the_stores_and_the_manifest(live: dict[str, Path]) ->
     files = {
         p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file()
     }
-    # The other files are those of the one store, and no file is a Parquet catalog.
+    # Every other file belongs to the one organism store, which replaces the Parquet catalog.
     store = release.store_name("homo_sapiens") + "/"
     assert {f for f in files if not f.startswith(store)} == {release.MANIFEST_NAME}
     assert store + "zarr.json" in files
@@ -412,7 +412,7 @@ def test_the_release_holds_the_stores_and_the_manifest(live: dict[str, Path]) ->
 def plain(frame: pd.DataFrame) -> dict[str, list[Any]]:
     """The values of a frame as plain Python values, for the comparison of two reads.
 
-    A value that a row does not record is None, and a value set is a sorted list.
+    A missing value becomes None, and a value set becomes a sorted list.
     """
 
     def value(cell: Any) -> Any:
@@ -428,7 +428,7 @@ def plain(frame: pd.DataFrame) -> dict[str, list[Any]]:
 def test_a_release_gives_the_rows_and_the_counts_of_the_live_catalog(
     live: dict[str, Path],
 ) -> None:
-    """The rows hold a null, a row without a value set, and an empty value set."""
+    """The catalog has a missing value, a dataset with unknown values, and an empty set."""
     frame = pd.read_parquet(live["catalog"])
     frame["curation_schema_version"] = [None, "7.1.0", "7.1.0"]
     frame["spatial"] = pd.array([None, True, False], dtype="boolean")
@@ -474,7 +474,7 @@ def test_open_census_reads_only_the_files_of_the_catalog_rows(
     assert {a.split("/")[0] for a in arrays} == {"obs", "obsm", "uns"}
     assert f"uns/{release.CELL_COUNTS}" not in arrays
 
-    # The first count reads the one file of the cell counts, and the next reads none.
+    # The first count reads the one cell count file, and the next count reuses it.
     assert census.count_cells("homo_sapiens") == 75
     assert read[1:] == [[f"{store}/uns/{release.CELL_COUNTS}/c/0/0"]]
     assert census.count_cells("homo_sapiens", {"tissue": "kidney"}) == 20
@@ -505,7 +505,7 @@ def test_a_changed_file_of_the_cell_counts_fails_the_count(
     manifest = built(live) / release.MANIFEST_NAME
     store = manifest.parent / release.store_name("homo_sapiens")
     (store / "uns" / release.CELL_COUNTS / "c" / "0" / "0").write_bytes(b"other")
-    # `open_census` does not read the cell counts.
+    # `open_census` leaves the cell counts for the first count.
     census = census2_sdk.open_census([manifest])
     with pytest.raises(release.ReleaseError, match="SHA-256") as error:
         census.count_cells("homo_sapiens")
@@ -595,7 +595,7 @@ def test_the_store_holds_the_catalog_columns_in_obs(live: dict[str, Path]) -> No
     assert {"store_uri", "organism", "spatial", "gene_reference_version"} < set(scalar)
     for column in scalar:
         assert list(store.obs[column]) == list(rows[column])
-    # A string column is one array of strings, and not a categorical.
+    # A string column stays one array of strings.
     assert isinstance(store.obs["organism"].dtype, pd.StringDtype)
 
 
@@ -612,7 +612,7 @@ def test_a_value_that_a_row_does_not_record_is_null_in_obs(
     assert list(obs["curation_schema_version"][1:]) == ["7.1.0", "7.1.0"]
     assert list(obs["spatial"].isna()) == [True, False, False]
     assert list(obs["spatial"][1:]) == [True, False]
-    # No row records a value, so the column is absent.
+    # The column is empty for every dataset, so the builder leaves it out.
     assert "is_primary_data" not in obs.columns
 
 
@@ -683,7 +683,7 @@ def test_the_store_holds_the_cell_counts(live: dict[str, Path]) -> None:
             for code in columns[column]
         ]
         assert got == [None if pd.isna(v) else str(v) for v in want[column]]
-    # A column that the stores do not hold is null in each entry.
+    # A column that is absent from the stores is null in every entry.
     assert set(columns["cell_type"]) == {-1}
     assert columns["tissue"].min() >= len(catalog.INDEXED)
 
@@ -784,7 +784,7 @@ def test_the_schema_names_each_column_type_of_the_store_format(
 
 
 def test_the_builder_reads_no_cell_value_of_obs(live: dict[str, Path]) -> None:
-    """The schema comes from the metadata, so the build reads no `obs` content."""
+    """The builder derives the cell `obs` schema from the `obs` metadata alone."""
     chunks = [
         path for path in live["prefix"].glob("*.zarr/obs/**/c/**/*") if path.is_file()
     ]
@@ -809,7 +809,7 @@ def test_the_builder_reads_no_cell_value_of_obs(live: dict[str, Path]) -> None:
 def test_the_builder_refuses_a_store_with_other_obs_columns(
     live: dict[str, Path], change: str, message: str
 ) -> None:
-    """The schema of the cell `obs` holds for each store of the organism."""
+    """Every dataset store of the organism is expected to match the cell `obs` schema."""
     adata = make_store("ds-other", 4, REFERENCE_IDS[:3], ["lung"], ["normal"], 51)
     obs = cast("pd.DataFrame", adata.obs)
     if change == "one more column":
@@ -939,7 +939,7 @@ def test_each_organism_has_its_organism_store(live: dict[str, Path]) -> None:
     assert list(mouse.var["n_measured_obs"]) == [0, 0, 5, 5, 5, 0, 0]
     human = organism_store(directory, "homo_sapiens")
     assert list(human.obs_names) == list(STORES)
-    # Each store holds the catalog rows and the cell counts of its organism.
+    # Each organism store carries the catalog and the cell counts of its own organism.
     assert set(mouse.obs["organism"]) == {"mus_musculus"}
     assert set(human.obs["organism"]) == {"homo_sapiens"}
     assert np.asarray(mouse.uns[release.CELL_COUNTS])[:, -1].sum() == 5
@@ -1041,7 +1041,7 @@ def test_the_builder_refuses_a_dataset_in_two_rows(live: dict[str, Path]) -> Non
 def test_the_builder_refuses_a_dataset_version_in_two_rows(
     live: dict[str, Path],
 ) -> None:
-    """A cell count entry names its store by the `dataset_version_id`."""
+    """A cell count entry finds its dataset by `dataset_version_id`."""
     frame = pd.read_parquet(live["catalog"])
     frame["dataset_version_id"] = "v-ds-a"
     frame.to_parquet(live["catalog"])

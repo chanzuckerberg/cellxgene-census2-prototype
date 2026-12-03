@@ -23,8 +23,7 @@ Each organism store describes the datasets of that organism in three places:
   `uns[VALUE_SET_LABELS]` names the matrix columns. A `<column>\\t<value>` label marks
   the datasets that contain that value. A bare `<column>` label marks the datasets
   whose values for that column are known. A filter on that column keeps a dataset with
-  unknown values, because the catalog excludes a dataset only when it knows the values
-  (design 2.2). The same filter excludes a dataset with a known empty set.
+  unknown values and excludes a dataset with a known empty set (design 2.2).
 - `uns[CELL_COUNTS]` is an integer matrix with one row per cell count entry and the
   columns `COUNT_COLUMNS`. `dataset` is the dataset's row number in `obs`. Each counted
   column stores the position of the value's label in `uns[VALUE_SET_LABELS]`, and -1
@@ -90,7 +89,8 @@ COUNT_COLUMNS = ("dataset", *catalog.COUNTED, "is_primary_data", "n_cells")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 # The root metadata file of the store of an organism, as a path in the release.
 _STORE_ROOT = re.compile(rf"{STORE_DIRECTORY}/[^/]+\.zarr/zarr\.json")
-# The parts of a store that hold the catalog rows without the cell counts.
+# The parts of an organism store that `open_manifest` reads: the catalog without the
+# cell counts.
 _ROW_PARTS = ("obs", f"obsm/{VALUE_SETS}", f"uns/{VALUE_SET_LABELS}")
 
 
@@ -108,7 +108,7 @@ class Manifest(TypedDict):
     release: str
     # The gene reference version of each organism, such as "GENCODE v48" (design 1.5).
     gene_reference_version: dict[str, str]
-    # One entry for each catalog row of the release.
+    # One entry for each dataset of the release.
     stores: list[StoreEntry]
     # The SHA-256 of each other file of the release, in hex. The key is the path of
     # the file in the release directory.
@@ -116,10 +116,10 @@ class Manifest(TypedDict):
 
 
 class ReleaseError(ValueError):
-    """A release that the SDK cannot use.
+    """A release that fails the checks of the SDK.
 
-    The manifest is malformed, or a file of the release is absent or differs from
-    the manifest.
+    Either the manifest is malformed, or a file of the release is missing or differs
+    from the manifest.
     """
 
 
