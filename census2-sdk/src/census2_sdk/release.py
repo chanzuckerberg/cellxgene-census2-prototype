@@ -21,10 +21,10 @@ The store of an organism holds the catalog rows of the organism in three parts:
   row records is absent.
 - `obsm[VALUE_SETS]` is a boolean matrix with one row for each dataset. It holds the
   value sets of the columns of `catalog.INDEXED`, and `uns[VALUE_SET_LABELS]` names its
-  columns. The label `<column>\\t<value>` marks the datasets that hold the value. The
-  label `<column>` marks the datasets that record a value set for the column. A
-  dataset that records no value set is not a dataset with an empty set, because the
-  catalog cannot exclude it (design 2.2).
+  columns. The label `<column>\\t<value>` marks the datasets that hold the value, and
+  the label `<column>` marks the datasets that record a value set. The catalog cannot
+  exclude a dataset that records no value set (design 2.2). This dataset thus differs
+  from a dataset with an empty set.
 - `uns[CELL_COUNTS]` is an integer matrix with one row for each cell count entry, and
   its columns are `COUNT_COLUMNS`. `dataset` is the row of the dataset in `obs`. The
   column of a counted value holds the position of the label of the value in
@@ -37,12 +37,14 @@ order of the columns. Its index is the name of the column. Its `type` column is 
 type of the column in the store format: `category`, `bool`, `string`, `int64`, or
 `float64`. The SDK does not read this table.
 
-Each array of these parts is one chunk, which is one file of the release. The store
-has consolidated metadata, so its root `zarr.json` describes each array. Thus the SDK
-reads the root `zarr.json` and one file for each array of the parts that it needs. It
-reads these files at the same time. `open_manifest` reads `obs` and the value sets.
-The SDK reads the cell counts when the first call of `count_cells` needs them. It
-does not read `X` or `var`.
+Each array of `obs`, `obsm`, and `uns` is one chunk, which is at most one file of the
+release. zarr writes no file for a chunk that holds only the fill value. The store has
+consolidated metadata, so its root `zarr.json` describes each array. Thus the SDK reads
+the root `zarr.json` and one file for each array that it needs. It reads these files at
+the same time.
+
+`open_manifest` reads `obs` and the value sets. The SDK reads the cell counts when the
+first call of `count_cells` needs them. The SDK does not read `X` or `var`.
 
 The manifest is UTF-8 JSON, and `Manifest` declares its fields. `validate_manifest`
 checks them. The design record reserves the format of the manifest (design section 8),
@@ -77,8 +79,8 @@ MANIFEST_VERSION = 2
 MANIFEST_NAME = "manifest.json"
 # The directory of the release that holds one AnnData-Zarr store for each organism.
 STORE_DIRECTORY = "census"
-# The parts of the store of an organism that hold its catalog rows, next to `obs`:
-# the matrix of the value sets in `obsm`, and its labels and the cell counts in `uns`.
+# The names of the parts that hold the catalog rows of an organism, next to `obs`. The
+# matrix of the value sets is in `obsm`. Its labels and the cell counts are in `uns`.
 VALUE_SETS = "value_sets"
 VALUE_SET_LABELS = "value_set_labels"
 CELL_COUNTS = catalog.COUNTS
@@ -350,8 +352,9 @@ def _counts(
     return frame
 
 
-# What `open_manifest` keeps of the store of each organism for the read of the cell
-# counts: the content of the root `zarr.json`, the labels, and the dataset versions.
+# `open_manifest` keeps three values of the store of each organism for the read of the
+# cell counts. The values are the content of the root `zarr.json`, the labels, and the
+# `dataset_version_id` values.
 _Kept = dict[str, tuple[bytes, list[str], np.ndarray]]
 
 
@@ -431,9 +434,9 @@ def open_manifest(
         raise ReleaseError(
             f"{source}: the rows of the release are not the stores of the manifest"
         )
-    # A row that records no version gives None, which no manifest holds. Each other
-    # value is compared as a string, which is how the release builder writes it into
-    # the manifest.
+    # A row that records no version gives None, which no manifest holds. The SDK
+    # compares each other value as a string, because the release builder writes it as a
+    # string into the manifest.
     found: dict[str | None, set[str | None]] = {}
     for organism_of_row, version in zip(
         _strings(catalog.recorded(frame, "organism")),

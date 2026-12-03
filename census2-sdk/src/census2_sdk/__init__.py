@@ -114,8 +114,8 @@ class Census:
             # A Parquet file starts with this magic number. Other content must be
             # a release manifest, and the rows are then the rows that it pins.
             if content.getvalue().startswith(b"PAR1"):
-                # One read per catalog, so that the rows and the counts come from
-                # one version. A release pins each file that the SDK reads.
+                # The SDK reads a catalog one time, so that the rows and the counts come
+                # from one version. A release pins each file that the SDK reads.
                 frame = _catalog.load(content)
                 count_read = functools.partial(_catalog.load_counts, content)
             else:

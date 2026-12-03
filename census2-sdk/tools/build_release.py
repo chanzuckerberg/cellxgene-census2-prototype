@@ -12,35 +12,38 @@ The builder writes the directory `<releases>/<name>/`, on the local file system:
     manifest.json                 the last write
 
 The builder reads the live catalog one time, and it derives each file of the release
-from that content. The release holds no copy of the Parquet file: the stores hold the
-catalog rows. The live catalog and the stores can be remote. A remote location needs
-the `s3` extra and credentials in the environment.
+from that content. The release holds no copy of the Parquet file, because the stores
+hold the catalog rows. The live catalog and the stores can be remote. A remote location
+needs the `s3` extra and credentials in the environment.
 
-The store of an organism is an AnnData that `anndata.read_zarr` opens. `obs` has one
-row for each store of the organism, and the index is the `dataset_id`. `var` has one
-row for each gene of the organism, and the index is the `feature_id`. `X` is a dense
-boolean matrix. A value is True when the dataset measured the gene, from the
-`measured` column of the store's `var`. The builder reads `var` and no expression
+The store of an organism is an AnnData that `anndata.read_zarr` opens. `obs` has one row
+for each store of the organism, and the index is the `dataset_id`. `var` has one row for
+each gene of the organism, and the index is the `feature_id`.
+
+`X` is a dense boolean matrix. A value is True when the dataset measured the gene, from
+the `measured` column of the store's `var`. The builder reads `var` and no expression
 data.
 
-The store also holds the catalog rows of the organism, in `obs`, `obsm`, and `uns`.
+The store also holds the catalog rows of the organism, in `obs`, `obsm`, and `uns`, and
 `census2_sdk.release` defines these parts. A catalog column with one value for each
 dataset is a column of `obs`. The value sets of the 18 indexed columns are one boolean
 matrix, and the cell counts are one integer matrix. The builder writes each array of
-these parts as one chunk. Thus a reader gets the catalog rows in few requests, which
-set the read time on object storage.
+these parts as one chunk, so the SDK gets the catalog rows in few requests. The number
+of requests sets the read time on object storage.
 
 `var` has two columns. `nnz` is the number of cells with a nonzero count of the gene.
 The builder adds the per-gene nnz files that the writer makes next to the stores
 (design 3.4). `n_measured_obs` is the number of cells of the datasets that measured
 the gene. A store without its file stops the build.
 
-The store holds the schema of the cell `obs` of the organism in `uns`. The schema is
-the name and the type of each column of the `obs` of a dataset store, in order. The builder reads
-the schema from the metadata of each store, in the open that reads `var`, and it reads
-no cell value. The stores of one organism must hold the same columns with the same
-types, in the same order. The builder stops at a store that differs from the first
-store, and at a column whose form is no type of the store format.
+The store holds the schema of the cell `obs` of the organism in `uns`. The schema is the
+name and the type of each column of the `obs` of a dataset store, in order. The builder
+reads the schema from the metadata of each store when it opens the store to read `var`.
+It reads no cell value of `obs`.
+
+The stores of one organism must hold the same columns with the same types, in the same
+order. The builder stops at a store that differs from the first store. It also stops at
+a column whose form is no type of the store format.
 
 A column of `X` names one gene in each store only when the stores hold the same genes
 in the same order. The builder also adds the nnz arrays by position. Thus the builder
@@ -107,8 +110,8 @@ def _one_chunk(
 ) -> None:
     """Write one element of the store. An array of the catalog parts is one chunk.
 
-    The parts are `obs`, `obsm`, and `uns`. anndata splits a large array into
-    chunks, and each chunk is one more object for a reader to request.
+    The parts are `obs`, `obsm`, and `uns`. anndata splits a large array into chunks,
+    and each chunk is one more request for the SDK.
     """
     # anndata gives the name of the element in `group`, and not its path in the store.
     path = f"{group.path}/{name}".lstrip("/")
@@ -128,10 +131,10 @@ def _write_store(
     target = directory / path
     target.parent.mkdir(parents=True, exist_ok=True)
     # `write_zarr` sets the chunks of `X` only, so the builder writes the elements
-    # through the callback that anndata supplies for this purpose. A string column
-    # stays a string column, which is one array and holds a null. `write_zarr` makes
-    # it a categorical, which is two arrays. With pandas 2, anndata writes a nullable
-    # string column only with this setting.
+    # through the callback that anndata supplies for this purpose. A string column stays
+    # a string column, which is one array and can hold a null. `write_zarr` makes it a
+    # categorical, which is two arrays. With pandas 2, anndata writes a nullable string
+    # column only with this setting.
     root = zarr.open_group(target, mode="w")
     with anndata.settings.override(allow_write_nullable_strings=True):
         write_dispatched(root, "/", adata, callback=_one_chunk)
@@ -283,8 +286,8 @@ def gene_nnz(
     return nnz
 
 
-# The pandas type of an `obs` column, by the kind of its values. The first three
-# types hold a null, and a float column holds NaN for it.
+# The pandas type of an `obs` column, by the kind of its values. The first three types
+# can hold a null, and a float column holds NaN for a null.
 _OBS_DTYPES = {
     "string": "string",
     "integer": "Int64",
@@ -297,10 +300,10 @@ def obs_columns(rows: pd.DataFrame) -> pd.DataFrame:
     """The catalog columns that hold one value for each dataset, as the `obs` of a store.
 
     The index is the `dataset_id`. Each column gets the nullable pandas type of its
-    values, so a row that records no value stays null. A column that no row records
-    is left out, and the SDK reads an absent column as a column that records no value.
-    A column with values of more than one type, or with a value that is not a scalar,
-    stops the build.
+    values, so a row that records no value stays null. The function leaves out a column
+    that no row records, and the SDK reads an absent column as a column that records no
+    value. A column with values of more than one type, or with a value that is not a
+    scalar, stops the build.
     """
     obs = pd.DataFrame(
         index=pd.Index(rows["dataset_id"].astype(str), name="dataset_id")
@@ -327,10 +330,10 @@ def catalog_parts(
     """The catalog rows of one organism, in the parts of its store.
 
     Return the `obs`, the value set matrix for `obsm`, and the entries of `uns`.
-    `census2_sdk.release` defines the parts. `counts` holds the cell count entries
-    of the catalog, from `catalog.load_counts`, or None for a catalog without cell
-    counts. The store holds each value as a string, which is how the SDK compares
-    it. The labels of one column are in sorted order.
+    `census2_sdk.release` defines the parts. `counts` holds the cell count entries of
+    the catalog, from `catalog.load_counts`, or None for a catalog without cell counts.
+    The store holds each value as a string, because the SDK compares the values as
+    strings. The labels of one column are in sorted order.
     """
     recorded = {c: catalog.recorded(rows, c) for c in catalog.INDEXED}
     values = {
@@ -457,8 +460,8 @@ def build(
     for column in ("dataset_id", "dataset_version_id"):
         repeated = sorted({str(d) for d in frame[column][frame[column].duplicated()]})
         if repeated:
-            # The SDK refuses a source that holds a dataset more than one time, and
-            # a cell count entry names its store by the dataset version.
+            # The SDK refuses a source that holds a dataset more than one time, and a
+            # cell count entry names its store by the `dataset_version_id`.
             raise ValueError(f"{live_catalog}: more than one row names {repeated}")
     counts = None
     if catalog.COUNTS in pq.read_schema(io.BytesIO(content)).names:

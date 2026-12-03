@@ -410,7 +410,7 @@ def test_the_release_holds_the_stores_and_the_manifest(live: dict[str, Path]) ->
 
 
 def plain(frame: pd.DataFrame) -> dict[str, list[Any]]:
-    """The values of a frame as plain Python values, so that two reads compare.
+    """The values of a frame as plain Python values, for the comparison of two reads.
 
     A value that a row does not record is None, and a value set is a sorted list.
     """
@@ -466,7 +466,7 @@ def test_open_census_reads_only_the_files_of_the_catalog_rows(
     store = release.store_name("homo_sapiens")
     (opened,) = read
     assert opened[0] == f"{store}/zarr.json"
-    # One file for each array of the rows, and no other `zarr.json`.
+    # The SDK reads one file for each array of the rows, and no other `zarr.json`.
     arrays = {name.removeprefix(f"{store}/").partition("/c/")[0] for name in opened[1:]}
     assert len(arrays) == len(opened) - 1
     assert f"obsm/{release.VALUE_SETS}" in arrays
@@ -484,7 +484,7 @@ def test_open_census_reads_only_the_files_of_the_catalog_rows(
 def test_a_release_at_a_remote_location_is_read_through_obstore(
     live: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """obstore reads a `file://` URL, so the URL stands in for a bucket."""
+    """obstore reads a `file://` URL, so the test uses this URL in place of a bucket."""
     manifest = built(live) / release.MANIFEST_NAME
     schemes = (*catalog.REMOTE_SCHEMES, "file://")
     monkeypatch.setattr(catalog, "REMOTE_SCHEMES", schemes)
@@ -757,7 +757,7 @@ def test_the_store_holds_the_schema_of_the_cell_obs(live: dict[str, Path]) -> No
 def test_the_schema_names_each_column_type_of_the_store_format(
     tmp_path: Path,
 ) -> None:
-    """One column of each `ColType`, in the forms in which anndata writes them."""
+    """The `obs` has one column of each `ColType`, in the form that anndata writes."""
     obs = pd.DataFrame(
         {
             "cell_type": pd.Categorical(["b", "a", "b"]),
@@ -784,7 +784,7 @@ def test_the_schema_names_each_column_type_of_the_store_format(
 
 
 def test_the_builder_reads_no_cell_value_of_obs(live: dict[str, Path]) -> None:
-    """The schema comes from the metadata, so `obs` content that cannot decode is not read."""
+    """The schema comes from the metadata, so the build reads no `obs` content."""
     chunks = [
         path for path in live["prefix"].glob("*.zarr/obs/**/c/**/*") if path.is_file()
     ]
@@ -1041,7 +1041,7 @@ def test_the_builder_refuses_a_dataset_in_two_rows(live: dict[str, Path]) -> Non
 def test_the_builder_refuses_a_dataset_version_in_two_rows(
     live: dict[str, Path],
 ) -> None:
-    """A cell count entry names its store by the dataset version."""
+    """A cell count entry names its store by the `dataset_version_id`."""
     frame = pd.read_parquet(live["catalog"])
     frame["dataset_version_id"] = "v-ds-a"
     frame.to_parquet(live["catalog"])

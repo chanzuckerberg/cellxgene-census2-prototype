@@ -64,17 +64,18 @@ releases/2026-09-01/
   dataset measured the gene.
 - The store also holds the catalog rows of the organism, and the release holds no copy of the
   Parquet file. Each catalog column with one value for each dataset is a column of `obs`. The
-  `store_uri` column is one of them, so a release query opens the stores at the same locations.
-  `obsm["value_sets"]` is a boolean matrix that holds the value sets of the 18 indexed columns, and
+  `store_uri` column is one of these columns, so a release query opens the stores at the same
+  locations.
+- `obsm["value_sets"]` is a boolean matrix that holds the value sets of the 18 indexed columns, and
   `uns["value_set_labels"]` names its columns. `uns["cell_counts"]` is an integer matrix with one
   row for each cell count entry. `census2_sdk.release` defines these parts. Each array of these
-  parts is one chunk, so a reader gets the catalog rows in few requests.
-- `uns["cell_obs_schema"]` is a table with the schema of the `obs` of the dataset stores of the
-  organism. It has one row for each column, in the order of the columns. The index is the name of
-  the column, and `type` is its type in the store format: `category`, `bool`, `string`, `int64`, or
-  `float64` (`census2_dataset_writer.ColType`). The builder reads the schema from the metadata of
-  each store. It stops at a store whose columns differ from those of the first store in name, type,
-  or order. The SDK does not read this table.
+  parts is one chunk, so the SDK gets the catalog rows in few requests.
+- `uns["cell_obs_schema"]` is a table with one row for each `obs` column of a dataset store of the
+  organism, in the order of the columns. The index is the name of the column. `type` is the type of
+  the column in the store format: `category`, `bool`, `string`, `int64`, or `float64`
+  (`census2_dataset_writer.ColType`). The SDK does not read this table.
+- The builder reads this schema from the metadata of each store. It stops at a store whose columns
+  differ from those of the first store in name, type, or order.
 - The `var` of the store has two columns. `nnz` is the number of cells with a nonzero count
   of the gene. `n_measured_obs` is the number of cells of the datasets that measured the gene. For
   `nnz`, the builder adds the per-gene nnz files that the ingest task writes next to the stores
@@ -180,10 +181,10 @@ holds one `measured` value for each gene of the reference.
 
 ## Query a release
 
-A source is a catalog or the manifest of a release. A release is a directory that holds one store
-for each organism, with the catalog rows of the organism, and a `manifest.json` (design 3.3). The
+A source is a catalog or the manifest of a release. A release is a directory with a `manifest.json`
+and one store for each organism (design 3.3). The store holds the catalog rows of the organism. The
 manifest pins each file of these stores by its SHA-256 and lists the `dataset_version_id` of each
-dataset store.
+dataset store. A live catalog stays a Parquet file.
 
 ```python
 census = census2_sdk.open_census(
@@ -191,17 +192,18 @@ census = census2_sdk.open_census(
 )
 ```
 
-The SDK reads the catalog rows from the stores in the directory of the manifest, and then queries
+The SDK reads the catalog rows from the stores in the directory of the manifest. It then queries
 those rows as it queries a catalog. Thus each call of `Census` and the checks before concatenation
 are the same for a release, a catalog, and a mix of the two. A later write to the live catalog does
-not change the release. `uns["census2"]["releases"]` maps the name of each release among the sources
-to the SHA-256 of its manifest. The SDK refuses two sources that name the same release.
+not change the release.
 
-The SDK reads only the files that hold the catalog rows, at the same time, and it checks the
-SHA-256 of each file against the manifest. These files are the root `zarr.json` of each store and
-one file for each array of `obs`, of the value sets, and of their labels. The SDK reads the file of
-the cell counts at the first call of `count_cells`. It does not read `X` or `var`. A live catalog
-stays a Parquet file.
+`uns["census2"]["releases"]` maps the name of each release among the sources to the SHA-256 of its
+manifest. The SDK refuses two sources that name the same release.
+
+The SDK reads only the files that hold the catalog rows, and it reads them at the same time. It
+checks the SHA-256 of each file against the manifest. The files are the root `zarr.json` of each
+store and one file for each array of `obs`, the value sets, and the labels. The SDK reads the file
+of the cell counts at the first call of `count_cells`. It does not read `X` or `var`.
 
 The manifest is UTF-8 JSON with five fields, and `census2_sdk.release` defines them:
 
@@ -215,14 +217,15 @@ The manifest is UTF-8 JSON with five fields, and `census2_sdk.release` defines t
 
 The manifest pins the identity of each dataset store and not its content. It holds no
 `writer_version` and no content digest of a dataset store, because no store and no catalog row
-records either value. The design record reserves the format of the manifest, so these fields are
-the format of version 2. Version 1 pinned a Parquet copy of the catalog, and the SDK refuses it.
+records either value. The design record reserves the format of the manifest, so these fields are the
+format of version 2. The SDK refuses a manifest of version 1, which pinned a Parquet copy of the
+catalog.
 
 The SDK compares three parts of the release with the manifest. The parts are the SHA-256 of each
 file that it reads, the `dataset_version_id` of the rows, and the gene reference version of each
 organism. The manifest must pin one store for each organism that it names, and no other store. The
-rows of an organism must record the one version that the manifest gives for it. A row that records
-no version fails this comparison.
+rows of an organism must record the one version that the manifest gives for the organism. A row that
+records no version fails this comparison.
 
 `open_census` raises `release.ReleaseError`, a `ValueError`, in three cases: a malformed manifest,
 an absent file of a store, and a file or a row that differs from the manifest. A source that does
