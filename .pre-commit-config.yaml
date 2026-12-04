@@ -5,13 +5,13 @@ repos:
       # The version range of CI. On each commit, so a configuration or notebook change has a check.
       - id: ruff-check
         name: ruff check
-        entry: pipx run 'ruff~=0.17.0' check --fix .
+        entry: ./ruff.sh check --fix .
         language: system
         always_run: true
         pass_filenames: false
       - id: ruff-format
         name: ruff format
-        entry: pipx run 'ruff~=0.17.0' format .
+        entry: ./ruff.sh format .
         language: system
         always_run: true
         pass_filenames: false

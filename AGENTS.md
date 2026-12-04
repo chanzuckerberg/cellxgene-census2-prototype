@@ -24,19 +24,19 @@ Lint and format the Python code with ruff before you commit a change to it. Run 
 this order, and let ruff fix as much as it can before you touch anything yourself:
 
 ```bash
-pipx run 'ruff~=0.17.0' check --fix .     # ruff fixes what it can
-pipx run 'ruff~=0.17.0' format .
-pipx run 'ruff~=0.17.0' check .           # then work through what is left, by hand
+./ruff.sh check --fix .     # ruff fixes what it can
+./ruff.sh format .
+./ruff.sh check .           # then work through what is left, by hand
 ```
 
-The commands pin the minor version of ruff, so `pipx run` takes a release in the 0.17 range. We
-take its default rules and its default width, and the root `ruff.toml` adds one rule (see below).
-The range changes only by a commit. CI and the local hooks run the same range. `required-version`
-in `ruff.toml` holds the range too, so ruff stops with an error when another minor version runs.
+`ruff.sh` runs ruff through `pipx run`, in the version range that `required-version` in the root
+`ruff.toml` names. The range pins the minor version of ruff, and it changes only by a commit. We
+take the default rules and the default width of ruff, and `ruff.toml` adds one rule (see below). CI
+and the local hooks call the same script, so they run the same range. ruff also stops with an error
+when another minor version runs.
 
-To move to a new minor version, change the range in `ruff.toml`, in these commands, in the two CI
-workflows, and in `.pre-commit-config.yaml`. Then run the commands and commit what the new release
-changes.
+To move to a new minor version, change the range in `ruff.toml`. Then run the commands and commit
+what the new release changes.
 
 Every Python file carries a `.py` extension, the Nextflow module binaries included. Ruff finds
 files by extension, so a script without one is skipped without a word. That is also what keeps a

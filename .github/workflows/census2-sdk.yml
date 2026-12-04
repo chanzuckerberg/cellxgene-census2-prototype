@@ -10,16 +10,20 @@ on:
       # The catalog builder reads the summary record that the writer defines.
       - "census2-dataset-writer/**"
       - ".github/workflows/census2-sdk.yml"
-      # The lint job reads the rule that this file adds.
+      # The lint job reads the rule and the version range of this file, through
+      # ruff.sh.
       - "ruff.toml"
+      - "ruff.sh"
   pull_request:
     paths:
       - "census2-sdk/**"
       # The catalog builder reads the summary record that the writer defines.
       - "census2-dataset-writer/**"
       - ".github/workflows/census2-sdk.yml"
-      # The lint job reads the rule that this file adds.
+      # The lint job reads the rule and the version range of this file, through
+      # ruff.sh.
       - "ruff.toml"
+      - "ruff.sh"
 
 permissions:
   contents: read
@@ -38,10 +42,10 @@ jobs:
       # The version range that a committer runs. See the root AGENTS.md,
       # "Python style".
       - name: Lint
-        run: pipx run 'ruff~=0.17.0' check census2-sdk
+        run: ./ruff.sh check census2-sdk
 
       - name: Check formatting
-        run: pipx run 'ruff~=0.17.0' format --check census2-sdk
+        run: ./ruff.sh format --check census2-sdk
 
   package:
     name: census2-sdk

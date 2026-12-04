@@ -1,5 +1,6 @@
 # The ruff defaults and one more rule. See AGENTS.md, "Python style".
-# ruff stops with an error when another minor version runs.
+# `ruff.sh` runs ruff in this range, and ruff stops with an error when another
+# minor version runs.
 required-version = "~=0.17.0"
 
 [lint]
