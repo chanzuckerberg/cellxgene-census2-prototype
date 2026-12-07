@@ -7,6 +7,7 @@ dataset's identifiers and `gene_reference_version`. Each store measured a differ
 reference genes, so the others are zero columns.
 """
 
+import importlib.metadata
 import shutil
 import threading
 from pathlib import Path
@@ -1216,3 +1217,9 @@ def test_result_of_two_stores_writes_to_h5ad(
     )
     obs = census.get_obs("homo_sapiens", {"tissue": "lung"})
     assert obs is not None and obs.index.name is None
+
+
+def test_the_sdk_package_requires_the_writer() -> None:
+    """The store format comes from the writer, so an SDK install brings the writer."""
+    requires = importlib.metadata.requires("census2-sdk") or []
+    assert any(r.startswith("census2-dataset-writer") for r in requires)

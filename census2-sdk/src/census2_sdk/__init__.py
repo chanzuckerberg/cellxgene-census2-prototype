@@ -73,12 +73,13 @@ import pyarrow as pa  # type: ignore[import-untyped]  # pyarrow has no types
 import scipy.sparse as sp
 import zarr
 from anndata.io import read_elem, sparse_dataset
+from census2_dataset_writer.store_format import MEASURED_COLUMN
 
 from census2_sdk import catalog as _catalog
 from census2_sdk import normalize as _normalize
 from census2_sdk import release as _release
 from census2_sdk.catalog import CanonicalFilter, Filter, members, open_store, unrecorded
-from census2_sdk.gene_reference import MEASURED_COLUMN, ORGANISMS
+from census2_sdk.gene_reference import ORGANISMS
 
 __all__ = [
     "Census",

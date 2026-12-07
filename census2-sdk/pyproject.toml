@@ -25,6 +25,10 @@ dependencies = [
     "pandas>=2.3",
     # The catalog is Parquet. pandas reads and writes it through pyarrow.
     "pyarrow>=15",
+    # The writer defines the store format, and the SDK reads the `obs` columns and
+    # the `measured` column from it. No package index holds the writer, so an
+    # install command names the writer's directory too (README, "Install").
+    "census2-dataset-writer",
 ]
 
 [project.optional-dependencies]

@@ -8,7 +8,8 @@ re-curated dataset version can hold other cells, so a cell-set difference is a f
 to record and not a failure. Values are compared on the cells and genes that both sides
 hold. The exit code is 0 when the values on the intersection are equal.
 
-    uv run --python 3.12 --with cellxgene-census==1.18.0 --with './census2-sdk[s3]' \\
+    uv run --python 3.12 --with cellxgene-census==1.18.0 \\
+        --with ./census2-dataset-writer --with './census2-sdk[s3]' \\
         census2-sdk/tools/compare_census1.py --catalog catalog.parquet \\
         --dataset-id <dataset_id> [--tissue lung] [--cell-type macrophage] \\
         [--out census2-sdk/tools/results/compare_<dataset_id>.json]

@@ -10,9 +10,12 @@ grammar, the per-chunk index, and private sources are later work.
 ## Install
 
 ```bash
-pip install ./census2-sdk          # local catalog over local stores
-pip install './census2-sdk[s3]'    # also read stores and catalogs on S3
+pip install ./census2-dataset-writer ./census2-sdk          # local catalog over local stores
+pip install ./census2-dataset-writer './census2-sdk[s3]'    # also read stores and catalogs on S3
 ```
+
+The SDK depends on `census2-dataset-writer`, which defines the store format. No package index holds
+the two packages, so each install command names both directories of a checkout of this repository.
 
 zarr ships no S3 client. The `s3` extra adds `obstore`, and the SDK uses it only for a remote URI.
 
@@ -252,7 +255,8 @@ It compares the cell sets, the gene sets, and the values on the intersection. A 
 re-curated dataset version can hold other cells, so a cell-set difference is a finding to record.
 
 ```bash
-uv run --python 3.12 --with cellxgene-census==1.18.0 --with './census2-sdk[s3]' \
+uv run --python 3.12 --with cellxgene-census==1.18.0 \
+    --with ./census2-dataset-writer --with './census2-sdk[s3]' \
     census2-sdk/tools/compare_census1.py --catalog catalog.parquet --dataset-id <dataset_id> \
     --out census2-sdk/tools/results/compare_<dataset_id>.json
 ```
@@ -276,10 +280,10 @@ pytest
 mypy
 ```
 
-The catalog builder in `tools/` imports `census2-dataset-writer` for the summary record: its type,
-its location in the store, and the check of its fields. The release builder imports it for the name
-of the `measured` column and the name of the per-gene nnz file. Thus the tests and mypy need the
-writer installed. The SDK package itself does not depend on it.
+The SDK imports the name of the `measured` column from the writer's `store_format` module. The
+catalog builder in `tools/` imports the writer for the summary record: its type, its location in
+the store, and the check of its fields. The release builder imports it for the name of the per-gene
+nnz file.
 
 Run both from this directory. `pytest` and `mypy` read their settings from `pyproject.toml` here. The tests write
 small stores to a temporary directory and need no network and no credentials. Lint and format with the ruff commands of the root `AGENTS.md`

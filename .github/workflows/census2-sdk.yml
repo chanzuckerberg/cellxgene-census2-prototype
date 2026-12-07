@@ -7,7 +7,7 @@ on:
     branches: [main]
     paths:
       - "census2-sdk/**"
-      # The catalog builder reads the summary record that the writer defines.
+      # The SDK depends on the writer, which defines the store format.
       - "census2-dataset-writer/**"
       - ".github/workflows/census2-sdk.yml"
       # The lint job reads the rule and the version range of this file, through
@@ -17,7 +17,7 @@ on:
   pull_request:
     paths:
       - "census2-sdk/**"
-      # The catalog builder reads the summary record that the writer defines.
+      # The SDK depends on the writer, which defines the store format.
       - "census2-dataset-writer/**"
       - ".github/workflows/census2-sdk.yml"
       # The lint job reads the rule and the version range of this file, through
@@ -60,9 +60,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Not editable: the tests then run against the installed package. The
-      # catalog builder in tools/ imports census2-dataset-writer for the summary
-      # record, so the tests and mypy need it. The SDK package itself does not.
+      # Not editable: the tests then run against the installed package. The SDK
+      # depends on census2-dataset-writer, and no package index holds the writer,
+      # so the command names the writer's directory in this checkout.
       - name: Install
         run: pip install ../census2-dataset-writer '.[dev,s3]'
 

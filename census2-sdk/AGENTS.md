@@ -13,12 +13,24 @@ This file records the sharp edges of the code, and the scaffolding that the writ
 - The catalog holds no numeric ranges and the filter accepts no numeric column. The stores hold no
   `raw_sum`, `nnz`, or the other three columns of design 2.1.
 
+## The writer dependency
+
+The SDK depends on `census2-dataset-writer` and imports its `store_format` module, which defines the
+store format. The writer does not import the SDK. No package index holds the two packages. Thus the
+dependency in `pyproject.toml` is the bare name, and each install command names the writer's
+directory too. A command that names only the SDK makes `pip` search the index for the writer, and
+that search finds no package today.
+
+An import of `store_format` runs the writer's `__init__.py`, which imports dask, h5py, and the other
+dependencies of the writer. anndata imports most of them already, so `import census2_sdk` takes
+about 0.04 s more than its 1.05 s. An SDK install also takes the writer's dependency ranges, such as
+`scipy>=1.18` and the pinned `cellxgene-ontology-guide`.
+
 ## The catalog builder
 
 `tools/build_catalog.py` imports `census2-dataset-writer`, which defines the summary record, reads
 it, and checks its fields with `read_summary`. The builder thus shares one definition of the record
-with the writer. The SDK package does not depend on the writer, so a user of the SDK does not
-install it. The tests and mypy do need it, and CI installs it.
+with the writer. The SDK package depends on the writer too (see "The writer dependency").
 
 ## The cell counts
 
@@ -47,8 +59,8 @@ from that content, so they agree also when the catalog changes later. The live c
 
 `tools/build_release.py` imports the SDK and `census2-dataset-writer`. The SDK defines the manifest
 in `census2_sdk.release`. The writer defines the name of the `measured` column and the name of the
-per-gene nnz file. The SDK and the writer do not import each other, and neither imports the release
-builder.
+per-gene nnz file. The SDK imports the writer's `store_format` module. The writer does not import
+the SDK, and neither imports the release builder.
 
 The snapshot is the content that the builder read with `catalog.read`, and not a frame that pandas
 writes again. Thus the snapshot equals the live catalog, and the presence stores and the manifest
