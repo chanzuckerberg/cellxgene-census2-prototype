@@ -6,7 +6,7 @@ AnnData-Zarr store per dataset. It runs locally under Docker, and on AWS HealthO
 A run starts from a manifest that `tools/cxg-manifest.py` prepares from the Discover API, one
 record per dataset. The pipeline runs one task per dataset: fetch the source h5ad from Discover's
 asset bucket on S3, build the store, and write the store and a receipt to `--outdir`. A final task
-reads the receipts and reports on the run.
+reads the manifest and the receipts, and reports on the run.
 
 The [`census2-dataset-writer`](../census2-dataset-writer/README.md) package decides whether a
 dataset is admitted and what a store contains; the runtime image installs it as a dependency. This
@@ -166,6 +166,13 @@ The store holds its summary record, with the dataset's identifiers and the gene 
 in the attributes of its root `zarr.json`. The `census2-dataset-writer` README describes the
 record. The receipt is the run log of the pipeline, and the run report reads it.
 
+The run report lists every dataset of the manifest with its receipt, under `per_dataset`. A task that
+fails on each attempt writes no receipt, and the run continues. For that dataset, the report gives
+a `failure_reason` in place of the receipt, and `no_receipt` holds its `dataset_version_id`. The
+reason says that the task failed. The error itself is in the task log, and `trace.txt` gives the
+exit status of each attempt. The report covers the datasets of the manifest, so it leaves out a
+receipt of a dataset that the manifest does not list.
+
 The per-gene nnz file holds, for each gene of the store's `var`, the number of cells with a nonzero
 count (design 3.4). The task counts them from the written store with
 `census2_dataset_writer.gene_nnz`. The file is one `.npy` array of `int64`, and it is not part of the
@@ -193,7 +200,7 @@ modules/local/ingest/resources/usr/bin/cxg-ingest.py \
     --record "$(head -1 manifest.jsonl)" --outdir ./out --refdata refdata/ --check
 
 modules/local/report/resources/usr/bin/ingestion-report.py ./out/*.json \
-    --out ingestion_report.json
+    --manifest manifest.jsonl --out ingestion_report.json
 ```
 
 ## AWS HealthOmics
@@ -254,6 +261,12 @@ AWS_ENDPOINT_URL=http://127.0.0.1:9000 tools/seed-mock-s3.py
 # Linux use the docker bridge gateway instead of this name.
 export AWS_ENDPOINT_URL=http://host.docker.internal:9000
 nf-test test --tag validation,ingest
+```
+
+The report script has its own tests. They need only the Python standard library:
+
+```bash
+python3 -m unittest discover -s tests
 ```
 
 Regenerate the pinned manifest to change the fixtures:

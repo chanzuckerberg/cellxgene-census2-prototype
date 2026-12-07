@@ -8,12 +8,16 @@ process REPORT {
 
     input:
     path receipts
+    // The report lists every dataset of the manifest, and an ignored INGEST
+    // task passes no receipt. The fixed name keeps the manifest apart from the
+    // receipts, which take their names from the datasets.
+    path manifest, stageAs: 'manifest.jsonl'
 
     output:
     path 'ingestion_report.json', emit: report
 
     script:
     """
-    ingestion-report.py ${receipts} --out ingestion_report.json
+    ingestion-report.py ${receipts} --manifest ${manifest} --out ingestion_report.json
     """
 }
