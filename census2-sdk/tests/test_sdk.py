@@ -894,12 +894,15 @@ def test_count_cells_with_nulls_and_primary_only(tmp_path: Path) -> None:
         census.count_cells("homo_sapiens", {"tissue": "lung"}, primary_only=True) == 3
     )
     assert census.count_cells("mus_musculus") == 0
-    # For an organism without a store, a count gives zero and `get_obs` gives an
-    # empty frame. `get_anndata` needs a store to read `var` from, as `get_var` does.
+    # For an organism without a store, a count gives zero. `get_anndata` and
+    # `get_obs` raise the error of `get_var`, with and without a filter.
     assert census.count_cells("mus_musculus", {"tissue": "lung"}) == 0
-    assert len(census.get_obs("mus_musculus", {"tissue": "lung"})) == 0
-    with pytest.raises(ValueError, match="no store of mus_musculus"):
-        census.get_anndata("mus_musculus", {"tissue": "lung"})
+    for call in (census.get_anndata, census.get_obs, census.get_var):
+        with pytest.raises(ValueError, match="the sources hold no store of mus_mus"):
+            call("mus_musculus")
+    for filtered in (census.get_anndata, census.get_obs):
+        with pytest.raises(ValueError, match="the sources hold no store of mus_mus"):
+            filtered("mus_musculus", {"tissue": "lung"})
 
 
 def test_count_cells_takes_tissue_general(tmp_path: Path) -> None:

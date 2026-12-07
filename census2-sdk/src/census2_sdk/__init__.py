@@ -154,7 +154,10 @@ class Census:
         the SDK opened stores, `obs` has the columns that all of them hold. If the
         catalog excluded every store, `obs` has the columns of the store format,
         which `OBS_COLUMNS` of the writer lists. `var` then comes from a call to
-        `get_var`, so the sources must hold a store of the organism.
+        `get_var`.
+
+        The sources must hold a store of the organism. If they hold none, the call
+        raises ValueError, as `get_var` and `get_obs` do.
 
         `layers` names the layers to add next to the counts. The one layer is
         `normalized`, which the SDK calculates from the counts with the Census 1
@@ -226,6 +229,9 @@ class Census:
         same checks. When no cell matches, the frame has zero rows and the same
         columns.
 
+        The sources must hold a store of the organism. If they hold none, the call
+        raises ValueError, as `get_anndata` does.
+
         `column_names` names the columns of the result, in that order. From each
         store, the SDK then reads only these columns, the filter columns,
         `dataset_id`, and `observation_joinid`. A store without a named column
@@ -251,6 +257,8 @@ class Census:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             parts = list(pool.map(read, records))
         if not parts:
+            if not (self.catalog["organism"] == organism).any():
+                raise ValueError(f"the sources hold no store of {organism}")
             return _empty_obs(column_names)
         # `anndata.concat` gives the frame the dtypes of the `get_anndata` result.
         result = cast("pd.DataFrame", anndata.concat(parts, join="inner").obs)

@@ -133,6 +133,9 @@ has the `obs` columns with their types, the `var` above, each layer of `layers`,
 columns then come from the store format (`OBS_COLUMNS` of `census2-dataset-writer`), and the count
 of stores opened is 0.
 
+The sources must hold a store of the organism. If they hold none, `get_anndata` and `get_obs` raise
+`ValueError`, as `get_var` does. `count_cells` returns 0 for that organism.
+
 ## Read `obs` only
 
 ```python
