@@ -15,7 +15,7 @@ format, so that the writer and a reader of a store use one definition:
 
 The module imports only the standard library, so a reader could depend on it
 without the writer's dependencies. The package re-exports these names. The SDK
-imports `MEASURED_COLUMN` from this module.
+imports `OBS_COLUMNS` and `MEASURED_COLUMN` from this module.
 """
 
 from enum import Enum

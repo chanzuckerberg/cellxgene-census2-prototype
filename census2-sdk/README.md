@@ -127,7 +127,11 @@ The result holds:
 - `uns["census2"]`, the sources, the releases among them, the count of catalog rows for the
   organism, and the count of stores opened
 
-When no cell matches, `get_anndata` returns None.
+When no cell matches, `get_anndata` returns an AnnData with zero rows, as Census 1 does. The result
+has the `obs` columns with their types, the `var` above, each layer of `layers`, and
+`uns["census2"]`. If the catalog excluded every store, the SDK opens no store for cells. The `obs`
+columns then come from the store format (`OBS_COLUMNS` of `census2-dataset-writer`), and the count
+of stores opened is 0.
 
 ## Read `obs` only
 
@@ -140,7 +144,7 @@ obs = census.get_obs(
 
 `get_obs` returns the `obs` of the selected cells as a DataFrame and reads no `X`. The frame equals
 the `obs` of the result of `get_anndata` for the same filter, and the SDK applies the same checks.
-When no cell matches, `get_obs` returns None.
+When no cell matches, `get_obs` returns a frame with zero rows and the same columns.
 
 `column_names` names the columns of the result, in that order. From each store, the SDK then reads
 only these columns, the filter columns, `dataset_id`, and `observation_joinid`. A store without a
@@ -280,10 +284,10 @@ pytest
 mypy
 ```
 
-The SDK imports the name of the `measured` column from the writer's `store_format` module. The
-catalog builder in `tools/` imports the writer for the summary record: its type, its location in
-the store, and the check of its fields. The release builder imports it for the name of the per-gene
-nnz file.
+The SDK imports the `obs` columns and the name of the `measured` column from the writer's
+`store_format` module. The catalog builder in `tools/` imports the writer for the summary record:
+its type, its location in the store, and the check of its fields. The release builder imports it
+for the name of the per-gene nnz file.
 
 Run both from this directory. `pytest` and `mypy` read their settings from `pyproject.toml` here. The tests write
 small stores to a temporary directory and need no network and no credentials. Lint and format with the ruff commands of the root `AGENTS.md`

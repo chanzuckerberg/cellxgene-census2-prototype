@@ -184,9 +184,9 @@ def expected(
 
 
 def query(census: census2_sdk.Census, obs_filter: Any) -> anndata.AnnData:
-    """A query that must select cells: `get_anndata` returns None when none match."""
+    """A query that must select cells."""
     result = census.get_anndata("homo_sapiens", obs_filter)
-    assert result is not None
+    assert result.n_obs
     return result
 
 
@@ -361,9 +361,123 @@ def test_max_workers_must_be_positive(
         census.get_anndata("homo_sapiens", {"tissue": "lung"}, max_workers=max_workers)
 
 
-def test_empty_result(corpus: dict[str, Path]) -> None:
+OBS_NAMES = [name for name, _ in census2_dataset_writer.OBS_COLUMNS]
+
+
+def test_empty_result_when_the_catalog_excludes_every_store(
+    corpus: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The result has zero rows, the `obs` columns of the store format, and `var`."""
     census = census2_sdk.open_census([corpus["catalog"]])
-    assert census.get_anndata("homo_sapiens", {"tissue": "brain"}) is None
+    var = census.get_var("homo_sapiens")
+    monkeypatch.setattr(census2_sdk, "_read_store", None)  # no store opens for cells
+    result = census.get_anndata("homo_sapiens", {"tissue": "brain"})
+    assert result.shape == (0, len(REFERENCE_IDS))
+    assert list(result.obs.columns) == OBS_NAMES
+    assert result.obs.index.name is None
+    pd.testing.assert_frame_equal(cast("pd.DataFrame", result.var), var)
+    assert X(result).dtype == np.float32
+    assert result.uns["census2"]["stores_in_catalog"] == 3
+    assert result.uns["census2"]["stores_opened"] == 0
+    result.write_h5ad(tmp_path / "empty.h5ad")
+    back = anndata.read_h5ad(tmp_path / "empty.h5ad")
+    assert back.shape == result.shape and list(back.obs.columns) == OBS_NAMES
+
+
+def test_empty_result_when_the_stores_hold_no_matching_cell(
+    corpus: dict[str, Path],
+) -> None:
+    """The result has zero rows, the `obs` columns of the opened stores, and `var`."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    lung = query(census, {"tissue": "lung"})
+    # No store holds `tissue_general`, so the catalog keeps the three stores.
+    result = census.get_anndata("homo_sapiens", {"tissue_general": "lung"})
+    assert result.shape == (0, len(REFERENCE_IDS))
+    assert kinds(result.obs) == kinds(lung.obs)
+    pd.testing.assert_frame_equal(
+        cast("pd.DataFrame", result.var), census.get_var("homo_sapiens")
+    )
+    assert X(result).dtype == X(lung).dtype
+    assert result.uns["census2"]["stores_opened"] == 3
+
+
+@pytest.mark.parametrize("obs_filter", [{"tissue": "brain"}, {"tissue_general": "x"}])
+def test_empty_result_holds_the_layers(
+    corpus: dict[str, Path], obs_filter: dict[str, str]
+) -> None:
+    """An empty result has each layer of `layers`, with or without an opened store."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    result = census.get_anndata("homo_sapiens", obs_filter, layers=["normalized"])
+    layer = result.layers["normalized"]
+    assert sp.issparse(layer) and layer.shape == (0, len(REFERENCE_IDS))
+    assert layer.dtype == np.float32
+    assert "normalized" not in census.get_anndata("homo_sapiens", obs_filter).layers
+
+
+def writer_store(dataset_id: str) -> anndata.AnnData:
+    """A store whose `obs` holds every column of `OBS_COLUMNS`, typed as the writer types it."""
+    adata = make_store(dataset_id, 6, REFERENCE_IDS[:3], ["lung"], ["normal"], 3)
+    obs = cast("pd.DataFrame", adata.obs)
+    col_type = census2_dataset_writer.ColType
+    for name, kind in census2_dataset_writer.OBS_COLUMNS:
+        if kind is col_type.STRING:
+            obs[name] = obs[name].to_numpy(dtype=object)
+        elif name in obs.columns:
+            continue
+        elif kind is col_type.CATEGORY:
+            obs[name] = pd.Categorical(["value"] * len(obs))
+        else:
+            obs[name] = np.zeros(len(obs), dtype=kind.value)
+    adata.obs = obs[OBS_NAMES]
+    return adata
+
+
+def kinds(obs: object) -> list[tuple[str, str, str]]:
+    """The name and the dtype of each column and, for a categorical, of its categories."""
+    frame = cast("pd.DataFrame", obs)
+    out = [("index", str(frame.index.dtype), "")]
+    for name in frame.columns:
+        dtype = frame[name].dtype
+        if isinstance(dtype, pd.CategoricalDtype):
+            out.append((str(name), "category", str(dtype.categories.dtype)))
+        else:
+            out.append((str(name), str(dtype), ""))
+    return out
+
+
+def test_empty_result_has_the_types_of_a_store_read(tmp_path: Path) -> None:
+    """With and without an opened store, an empty result has the same columns and types.
+
+    The first catalog proves that the store holds no brain cell, so the SDK opens no
+    store and takes the columns from `OBS_COLUMNS`. The second catalog lacks the
+    `tissue` column, so the SDK opens the store and takes the columns from it.
+    """
+    path = one_store_catalog(tmp_path, writer_store("ds-w"), "ds-w")
+    catalog.load(path).drop(columns=["tissue"]).to_parquet(
+        tmp_path / "no-tissue.parquet", index=False
+    )
+    listed = census2_sdk.open_census([path])
+    opened = census2_sdk.open_census([tmp_path / "no-tissue.parquet"])
+    brain = {"tissue": "brain"}
+    columns = ["sex", "nnz", "observation_joinid", "is_primary_data", "raw_sum"]
+    for layers in ([], ["normalized"]):
+        from_list = listed.get_anndata("homo_sapiens", brain, layers=layers)
+        from_store = opened.get_anndata("homo_sapiens", brain, layers=layers)
+        assert from_list.uns["census2"]["stores_opened"] == 0
+        assert from_store.uns["census2"]["stores_opened"] == 1
+        assert from_list.shape == from_store.shape == (0, len(REFERENCE_IDS))
+        assert kinds(from_list.obs) == kinds(from_store.obs)
+        assert [name for name, _, _ in kinds(from_list.obs)] == ["index", *OBS_NAMES]
+        assert kinds(from_list.var) == kinds(from_store.var)
+        assert list(from_list.var_names) == list(from_store.var_names)
+        assert X(from_list).dtype == X(from_store).dtype
+        assert list(from_list.layers) == list(from_store.layers)
+    for column_names in (None, columns):
+        obs_list = listed.get_obs("homo_sapiens", brain, column_names=column_names)
+        obs_store = opened.get_obs("homo_sapiens", brain, column_names=column_names)
+        assert len(obs_list) == len(obs_store) == 0
+        assert kinds(obs_list) == kinds(obs_store)
+        assert list(obs_list.columns) == (column_names or OBS_NAMES)
 
 
 def test_over_exclusion_is_visible(corpus: dict[str, Path]) -> None:
@@ -428,10 +542,10 @@ def test_row_without_a_recorded_reference_refused(tmp_path: Path) -> None:
 def test_absent_column_selects_no_cells(corpus: dict[str, Path]) -> None:
     """The catalog keeps a store whose obs lacks the column; the read then matches none.
 
-    The result is None, as when the catalog excludes every store.
+    The result has zero rows, as when the catalog excludes every store.
     """
     census = census2_sdk.open_census([corpus["catalog"]])
-    assert census.get_anndata("homo_sapiens", {"tissue_general": "lung"}) is None
+    assert census.get_anndata("homo_sapiens", {"tissue_general": "lung"}).n_obs == 0
 
 
 def test_catalog_without_a_column_keeps_the_dataset(
@@ -457,11 +571,11 @@ def test_catalog_without_a_column_keeps_the_dataset(
         tmp_path / "no-version.parquet", index=False
     )
 
-    # The catalog keeps the store; its cells hold no lung, so the result is None.
+    # The catalog keeps the store; its cells hold no lung, so the result is empty.
     alone = census2_sdk.open_census([tmp_path / "no-tissue.parquet"])
     lung = catalog.canonicalize({"tissue": "lung"})
     assert len(catalog.exclude(alone.catalog, "homo_sapiens", lung)) == 1
-    assert alone.get_anndata("homo_sapiens", {"tissue": "lung"}) is None
+    assert alone.get_anndata("homo_sapiens", {"tissue": "lung"}).n_obs == 0
 
     mixed = census2_sdk.open_census(
         [tmp_path / "full.parquet", tmp_path / "no-tissue.parquet"]
@@ -694,7 +808,7 @@ def test_null_is_not_a_value(corpus: dict[str, Path], tmp_path: Path) -> None:
     path = one_store_catalog(tmp_path, adata, "ds-n")
     assert list(catalog.load(path)["tissue"][0]) == ["lung"]
     census = census2_sdk.open_census([path])
-    assert census.get_anndata("homo_sapiens", {"tissue": "nan"}) is None
+    assert census.get_anndata("homo_sapiens", {"tissue": "nan"}).n_obs == 0
     assert query(census, {"tissue": "lung"}).n_obs == 4
 
 
@@ -746,8 +860,7 @@ def test_count_cells_equals_the_query(
 ) -> None:
     census = census2_sdk.open_census([corpus["catalog"]])
     result = census.get_anndata("homo_sapiens", obs_filter)
-    want = 0 if result is None else result.n_obs
-    assert census.count_cells("homo_sapiens", obs_filter) == want
+    assert census.count_cells("homo_sapiens", obs_filter) == result.n_obs
 
 
 def test_cell_counts_add_up_to_n_obs(corpus: dict[str, Path]) -> None:
@@ -781,9 +894,12 @@ def test_count_cells_with_nulls_and_primary_only(tmp_path: Path) -> None:
         census.count_cells("homo_sapiens", {"tissue": "lung"}, primary_only=True) == 3
     )
     assert census.count_cells("mus_musculus") == 0
-    # For an organism with no store, a query with a filter gives zero and None.
+    # For an organism without a store, a count gives zero and `get_obs` gives an
+    # empty frame. `get_anndata` needs a store to read `var` from, as `get_var` does.
     assert census.count_cells("mus_musculus", {"tissue": "lung"}) == 0
-    assert census.get_anndata("mus_musculus", {"tissue": "lung"}) is None
+    assert len(census.get_obs("mus_musculus", {"tissue": "lung"})) == 0
+    with pytest.raises(ValueError, match="no store of mus_musculus"):
+        census.get_anndata("mus_musculus", {"tissue": "lung"})
 
 
 def test_count_cells_takes_tissue_general(tmp_path: Path) -> None:
@@ -1059,7 +1175,6 @@ def test_get_obs_reads_the_named_columns_only(
     """The result holds the named columns in the given order, and the same cells."""
     census = census2_sdk.open_census([corpus["catalog"]])
     full = census.get_obs("homo_sapiens", {"tissue": "lung"})
-    assert full is not None
     names: list[str] = []
 
     def spy(elem: Any) -> Any:
@@ -1069,7 +1184,6 @@ def test_get_obs_reads_the_named_columns_only(
     monkeypatch.setattr(census2_sdk, "read_elem", spy)
     columns = ["disease", "dataset_id", "disease"]  # a repeated name counts once
     obs = census.get_obs("homo_sapiens", {"tissue": "lung"}, column_names=columns)
-    assert obs is not None
     pd.testing.assert_frame_equal(obs, full[["disease", "dataset_id"]])
     # The SDK reads the filter column `tissue` and leaves it out of the result.
     # It reads no column that the call does not need.
@@ -1079,12 +1193,23 @@ def test_get_obs_reads_the_named_columns_only(
         census.get_obs("homo_sapiens", column_names=["tissue", "donor_id"])
 
 
-def test_get_obs_returns_none_and_applies_the_checks(
+def test_get_obs_returns_no_cell_and_applies_the_checks(
     corpus: dict[str, Path], tmp_path: Path
 ) -> None:
+    """An empty frame equals the `obs` of the empty `get_anndata` result."""
     census = census2_sdk.open_census([corpus["catalog"]])
-    assert census.get_obs("homo_sapiens", {"tissue": "brain"}) is None
-    assert census.get_obs("homo_sapiens", {"tissue_general": "lung"}) is None
+    for obs_filter in ({"tissue": "brain"}, {"tissue_general": "lung"}):
+        obs = census.get_obs("homo_sapiens", obs_filter)
+        assert len(obs) == 0 and obs.index.name is None
+        result = census.get_anndata("homo_sapiens", obs_filter)
+        pd.testing.assert_frame_equal(obs, cast("pd.DataFrame", result.obs))
+    # The catalog excludes every store, so the names come from the store format.
+    brain = {"tissue": "brain"}
+    columns = ["sex", "dataset_id", "sex"]  # a repeated name counts once
+    obs = census.get_obs("homo_sapiens", brain, column_names=columns)
+    assert list(obs.columns) == ["sex", "dataset_id"] and len(obs) == 0
+    with pytest.raises(ValueError, match=r"obs has no column \['leiden'\]"):
+        census.get_obs("homo_sapiens", brain, column_names=["sex", "leiden"])
     frame = catalog.load(corpus["catalog"])
     frame.loc[frame["dataset_id"] == "ds-a", "spatial"] = True
     frame.to_parquet(tmp_path / "catalog.parquet", index=False)
@@ -1216,7 +1341,7 @@ def test_result_of_two_stores_writes_to_h5ad(
         result.obs_names
     )
     obs = census.get_obs("homo_sapiens", {"tissue": "lung"})
-    assert obs is not None and obs.index.name is None
+    assert obs.index.name is None
 
 
 def test_the_sdk_package_requires_the_writer() -> None:

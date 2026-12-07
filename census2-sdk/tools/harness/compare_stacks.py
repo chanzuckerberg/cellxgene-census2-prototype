@@ -344,19 +344,6 @@ def run_one(
         )
         record.update(status="unsupported", reason=str(reason), owner=who)
         return record
-    except sdk_adapter.NoCells as reason:
-        rows = _obs_rows(load_result(result_dir))
-        found = Finding("row-set", "obs", f"{reason}; Census 1 selected {rows}")
-        record.update(
-            seconds=round(time.monotonic() - t0, 1),
-            notes=[],
-            cells={"census1": rows, "sdk": 0},
-            findings=[_finding_record(found, _row_columns(query, pins))]
-            if rows
-            else [],
-            status="fail" if rows else "vacuous",
-        )
-        return record
     record["seconds"] = round(time.monotonic() - t0, 1)
     record["notes"] = notes
     census1 = drop_soma_joinid(load_result(result_dir))
@@ -402,10 +389,13 @@ def run_one(
         _finding_record(f, row_columns, expected(f, census1, sdk)) for f in findings
     ]
     blocking = [f for f in record["findings"] if "expected" not in f]
-    if selected["census1"] == 0 and selected["sdk"] == 0:
-        record["status"] = "vacuous"  # no row to compare; the findings stay on record
+    if blocking:
+        record["status"] = "fail"
+    elif selected["census1"] == 0 and selected["sdk"] == 0:
+        # Both sides selected nothing, and each finding is an expected difference.
+        record["status"] = "vacuous"
     else:
-        record["status"] = "fail" if blocking else "pass"
+        record["status"] = "pass"
     return record
 
 
