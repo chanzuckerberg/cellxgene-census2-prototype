@@ -39,6 +39,7 @@ import pandas as pd
 from scipy import sparse
 
 import census2_sdk
+from census2_sdk import filter_expr
 from harness import sdk_adapter
 from harness.canonical import (
     Arrays,
@@ -286,7 +287,8 @@ def _row_columns(query: BoundQuery, pins: dict[str, Any]) -> set[str]:
     """The obs columns that the filter names. `answer` accepted it, so this cannot raise."""
     if not query.obs_filter:
         return set()
-    return set(sdk_adapter.translate(query.obs_filter, pins))
+    analysis = filter_expr.analyze(sdk_adapter.translate(query.obs_filter, pins))
+    return set(analysis.columns or ())
 
 
 def _finding_record(

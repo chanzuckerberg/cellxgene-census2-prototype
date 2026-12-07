@@ -27,6 +27,7 @@ import time
 
 import anndata
 import cellxgene_census
+import narwhals as nw
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -76,9 +77,10 @@ def main() -> int:
 
     started = time.time()
     census = census2_sdk.open_census([args.catalog])
-    ours = census.get_anndata(
-        "homo_sapiens", {"dataset_id": args.dataset_id, **obs_filter}
-    )
+    expr = nw.col("dataset_id") == args.dataset_id
+    for column, value in obs_filter.items():
+        expr = expr & (nw.col(column) == value)
+    ours = census.get_anndata("homo_sapiens", expr)
     sdk_seconds = round(time.time() - started, 1)
     if ours is None:
         raise SystemExit(f"the SDK selects no cell of {args.dataset_id}")

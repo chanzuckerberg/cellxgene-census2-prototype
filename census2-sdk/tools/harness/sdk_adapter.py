@@ -1,14 +1,14 @@
 """The Census 2 SDK as the stack under test of the validation harness.
 
 `answer` takes one bound corpus query and the clamp of its recorded Census 1 result. It
-translates the query's TileDB-SOMA `value_filter` into the SDK's filter mapping. It runs
+translates the query's TileDB-SOMA `value_filter` into a Narwhals expression. It runs
 `get_anndata`, `get_obs`, `get_var`, or `get_presence_matrix` over the catalog and returns
 the canonical arrays of the result. The comparator then reads the two sides in the same
 form.
 
-The SDK takes equality and membership on the indexed catalog columns and on
-`dataset_id`. A query that it cannot express raises `Unsupported` with the reason, so
-the driver lists the query instead of a false difference. The SDK has no var filter.
+The adapter translates a conjunction of equality and membership clauses on the obs
+columns. A query outside that grammar raises `Unsupported` with the reason, so the
+driver lists the query instead of a false difference. The SDK has no var filter.
 The adapter applies a var filter of one equality or membership clause to the result
 after the read. The notes of the answer say so.
 
@@ -18,10 +18,13 @@ aligns it with the Census 1 matrix by these labels.
 """
 
 import ast
+import functools
+import operator
 import re
 from collections.abc import Sequence
 from typing import Any, cast
 
+import narwhals as nw
 import numpy as np
 import pandas as pd
 from scipy import sparse
@@ -43,19 +46,20 @@ PRESENCE_WORKERS = 32
 
 
 class Unsupported(Exception):
-    """The SDK cannot express this query. The message names the reason."""
+    """The adapter or the SDK cannot express this query. The message names the reason."""
 
 
 class NoCells(Exception):
     """The SDK selected no cell, so `get_anndata` or `get_obs` returned None."""
 
 
-def _values(text: str) -> list[str]:
+def _values(text: str) -> list[Any]:
+    """The literal values of a clause, such as `'lung'`, `True`, or a list of them."""
     try:
         value = ast.literal_eval(text)
     except (SyntaxError, ValueError) as error:
         raise Unsupported(f"the filter value is not a literal: {text!r}") from error
-    return [str(v) for v in (value if isinstance(value, list) else [value])]
+    return value if isinstance(value, list) else [value]
 
 
 def clauses(value_filter: str) -> list[str]:
@@ -84,30 +88,42 @@ def clauses(value_filter: str) -> list[str]:
     return [p.strip() for p in parts]
 
 
-def translate(value_filter: str, pins: dict[str, Any]) -> dict[str, list[str]]:
-    """The SDK filter mapping of a conjunction of equality and membership clauses.
+def _member(column: str, term: str) -> nw.Expr:
+    """The cells whose multi-valued `column` holds `term` as a member.
 
-    A multi-valued column takes the bare term of the pin. The Census 1 filter lists the
-    joined values that hold the term (`<column>_matches` in the pins), because Census 1
-    compares the whole string.
+    The members of a value are joined by `schema.MULTIVALUE_SEP`, with any space
+    around each member. The pinned terms are ontology term identifiers, which hold
+    no regular expression character.
     """
-    mapping: dict[str, list[str]] = {}
+    sep = re.escape(census2_sdk.schema.MULTIVALUE_SEP.strip())
+    pattern = rf"(?:^|{sep})\s*{term}\s*(?:{sep}|$)"
+    return nw.col(column).cast(nw.String).str.contains(pattern)
+
+
+def translate(value_filter: str, pins: dict[str, Any]) -> nw.Expr:
+    """The expression of a conjunction of equality and membership clauses.
+
+    Each clause names one obs column and its literal values. A multi-valued column
+    takes the bare term of the pin, and a cell matches when the term is a member of
+    its value. The Census 1 filter lists the joined values that
+    hold the term (`<column>_matches` in the pins), because Census 1 compares the whole
+    string.
+    """
+    terms = []
     for clause in clauses(value_filter):
         match = CLAUSE.match(clause)
         if match is None:
             raise Unsupported(
-                f"the SDK filter takes equality and membership only: {clause!r}"
+                f"the adapter takes equality and membership only: {clause!r}"
             )
         column, values = match["column"], _values(match["value"])
         if column in census2_sdk.schema.MULTIVALUED:
             if values != pins.get(f"{column}_matches"):
                 raise Unsupported(f"no bare term is pinned for {column} = {values}")
-            values = [pins[column]]
-        # A conjunction keeps the values that every clause of the column accepts.
-        if column in mapping:
-            values = [v for v in mapping[column] if v in values]
-        mapping[column] = values
-    return mapping
+            terms.append(_member(column, pins[column]))
+        else:
+            terms.append(nw.col(column).is_in(values))
+    return functools.reduce(operator.and_, terms)
 
 
 def _var_rows(var: pd.DataFrame, var_filter: str) -> np.ndarray:
@@ -115,7 +131,7 @@ def _var_rows(var: pd.DataFrame, var_filter: str) -> np.ndarray:
     match = CLAUSE.match(var_filter.strip())
     if match is None or match["column"] not in var.columns:
         raise Unsupported(f"the SDK has no var filter: {var_filter!r}")
-    values = _values(match["value"])
+    values = [str(v) for v in _values(match["value"])]
     return var[match["column"]].astype(str).isin(values).to_numpy()
 
 
@@ -148,15 +164,9 @@ def answer(
         kept = var[_var_rows(var, query.var_filter)]
         return canonicalize_frame("var", kept), [selected]
 
-    obs_filter = translate(query.obs_filter, pins) if query.obs_filter else {}
-    clamped = set(clamp)
-    if "dataset_id" in obs_filter:
-        clamped &= set(obs_filter["dataset_id"])
-    obs_filter["dataset_id"] = sorted(clamped)
-    try:  # the SDK refuses a column that the catalog does not index
-        census2_sdk.catalog.canonicalize(obs_filter)
-    except ValueError as error:
-        raise Unsupported(str(error)) from error
+    obs_filter = nw.col("dataset_id").is_in(sorted(clamp))
+    if query.obs_filter:
+        obs_filter = translate(query.obs_filter, pins) & obs_filter
     # Any other error of the read is a defect of the stores or the SDK, so it fails the run.
     if query.accessor == "get_obs":
         # The oracle runner asks Census 1 for the same columns.

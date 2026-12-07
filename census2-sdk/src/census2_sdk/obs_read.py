@@ -8,7 +8,7 @@
    store format (see `read_column`). A numeric or boolean column gives its values
    (`Values`), and a string column its strings (`Strings`).
 2. **Filter.** `table` puts the columns in a pyarrow table, a categorical column as a
-   `DictionaryArray` over the codes. `census2_sdk.obs_filter.evaluate` evaluates the
+   `DictionaryArray` over the codes. `census2_sdk.filter_expr.evaluate` evaluates the
    filter on it.
 3. **Result.** `take` of each column gives the values of the kept cells as a pandas
    array. A categorical column keeps only the categories that the kept cells use.

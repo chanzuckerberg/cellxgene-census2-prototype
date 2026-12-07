@@ -4,8 +4,8 @@ Query Census 2 stores through a catalog and return one AnnData.
 
 The SDK runs one query end to end over the stores that `census2-dataset-writer` writes. The
 catalog excludes the datasets that cannot match. The SDK opens the remaining stores, reads the
-selected cells, and concatenates them by gene position. The result is one AnnData. The filter
-grammar, the per-chunk index, and private sources are later work.
+selected cells, and concatenates them by gene position. The result is one AnnData. The SDK does
+not yet have the per-chunk index or private sources.
 
 ## Install
 
@@ -101,14 +101,38 @@ inventory.
 
 ```python
 import census2_sdk
+import narwhals as nw
 
 census = census2_sdk.open_census(sources=["catalog.parquet"])
-adata = census.get_anndata("homo_sapiens", obs_filter={"tissue": "lung"})
+lung = nw.col("tissue") == "lung"
+adata = census.get_anndata("homo_sapiens", lung & (nw.col("nnz") >= 500))
 ```
 
-`obs_filter` maps a column to one value or to a list of values. The SDK selects a cell when every
-column holds one of its values. The columns are the 18 indexed columns and `dataset_id`. The
-`disease` columns are multi-valued, and a value matches when it is one of the members.
+`obs_filter` is any boolean [Narwhals](https://narwhals-dev.github.io/narwhals/) expression on the
+`obs` columns, or None for every cell. `census2_sdk.schema` names the columns. The SDK selects a
+cell where the expression is true. As in SQL, a comparison with a null gives null, and a cell whose
+result is null stays out. Thus `nw.col("tissue") != "lung"` selects no cell whose tissue is null.
+
+The SDK plans the filter before it opens a store:
+
+- The catalog test evaluates the filter on the value sets of each catalog row. It excludes a
+  dataset where no cell can match, and it proves a dataset whole where every cell matches. It also
+  prunes `|` and `~`.
+- From each remaining store, the SDK reads only the filter columns first, a categorical column as
+  its codes. A store with no selected cell stops there. A whole store reads no filter column.
+
+The plan reads the nodes of the expression. A filter that the plan cannot fully read, such as one
+with `nw.all()` or `is_null`, gives the same result more slowly: the SDK reads every `obs` column,
+or it keeps every dataset without the catalog test. A filter column that a store does not hold
+raises `ValueError`.
+
+A multi-valued column, such as `disease`, holds its members joined by `" || "`. A filter on one
+member uses a string operation on the column:
+
+```python
+member = r"(?:^|\|\|)\s*flu\s*(?:\|\||$)"
+flu = nw.col("disease").cast(nw.String).str.contains(member)
+```
 
 The result holds:
 
@@ -129,10 +153,8 @@ When no cell matches, `get_anndata` returns None.
 ## Read `obs` only
 
 ```python
-obs = census.get_obs("homo_sapiens", {"tissue": "lung"})
-obs = census.get_obs(
-    "homo_sapiens", {"tissue": "lung"}, column_names=["sex", "donor_id"]
-)
+obs = census.get_obs("homo_sapiens", lung)
+obs = census.get_obs("homo_sapiens", lung, column_names=["sex", "donor_id"])
 ```
 
 `get_obs` returns the `obs` of the selected cells as a DataFrame and reads no `X`. The frame equals
@@ -213,16 +235,19 @@ query that reads it, and the error names the store, the dataset, and the source.
 ## Count
 
 ```python
-n = census.count_cells("homo_sapiens", {"cell_type": "neutrophil"})
-n = census.count_cells("homo_sapiens", {"tissue": "blood"}, primary_only=True)
+n = census.count_cells("homo_sapiens", nw.col("cell_type") == "neutrophil")
+n = census.count_cells(
+    "homo_sapiens", (nw.col("tissue") == "blood") & nw.col("is_primary_data")
+)
 ```
 
-`count_cells` sums the cell counts in the catalog rows and opens no store. A cell matches by the
-rule of `get_anndata`, and the catalog excludes the same datasets. Thus, without `primary_only`, the
-count equals the `n_obs` of the result of `get_anndata` when there is one. A count joins no
-matrices, so it does not apply the checks before concatenation. The filter takes the counted columns
-and `dataset_id`, and a filter on another indexed column raises `ValueError`. With `primary_only`,
-the count includes only the cells whose `is_primary_data` is true.
+`count_cells` counts the selected cells from the catalog and opens no store. Each catalog row holds
+the cell counts of its store, one for each combination of the counted columns. The SDK evaluates
+the filter on these combinations and sums the counts that it selects. A cell matches by the rule of
+`get_anndata`, so the count equals the `n_obs` of the result of `get_anndata` when there is one. A
+count joins no matrices, so it does not apply the checks before concatenation. The filter takes the
+columns of `catalog.COUNTED`, `dataset_id`, and `is_primary_data`. A filter on another column, or
+one whose columns the plan cannot name, raises `ValueError`.
 
 On the 1,258 stores, the call counts 374,463 human neutrophils, and Census 1 gives the same count.
 On a laptop, `open_census` and the first count take about 40 ms together, and a later count takes

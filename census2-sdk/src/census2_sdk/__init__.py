@@ -5,23 +5,49 @@ cannot match. It then opens the remaining stores and concatenates the selected c
 gene position (design 4.1 to 4.4).
 
     import census2_sdk
+    import narwhals as nw
 
     census = census2_sdk.open_census(sources=["catalog.parquet"])
-    adata = census.get_anndata("homo_sapiens", obs_filter={"tissue": "lung"})
+    lung = nw.col("tissue") == "lung"
+    adata = census.get_anndata("homo_sapiens", lung & (nw.col("nnz") >= 500))
 
 A source is a catalog or the manifest of a release. A manifest pins a snapshot of the
 catalog, and the SDK queries that snapshot as it queries a catalog. Thus a release and
 a catalog compose in one call. `census2_sdk.release` defines the manifest.
 
-`obs_filter` maps a catalog column to one value or to a list of values. The SDK selects
-a cell when every column holds one of its values. The columns are the 18 indexed
-columns of design 2.2 and `dataset_id`. A filter grammar is open (design section 8).
+The filter
+----------
+`obs_filter` is any boolean Narwhals expression on the `obs` columns, or None for
+every cell. `census2_sdk.schema` names the columns. The SDK keeps a cell where the
+expression is true. Narwhals follows SQL's three-valued logic: a comparison with a
+null gives null, `~` of a null is null, and a cell whose result is null stays out.
 
+The core of the SDK is untyped and complete. It has no query class and no expression
+helpers, and each capability below works for an expression that a user writes by hand
+with `nw.col`. Before it reads a store, the SDK plans the filter
+(`census2_sdk.filter_expr`):
+
+- It finds the columns that the filter reads. From each store, it reads only these
+  columns first, a categorical column as its codes (`census2_sdk.obs_read`). A store
+  that keeps no cell stops there, and reads no other column and no `X`.
+- It evaluates the filter on the value sets of each catalog row
+  (`census2_sdk.value_sets`). This test excludes a dataset where no cell can match, and
+  proves a dataset whole where every cell matches. A whole store reads no filter
+  column. The test also prunes `|` and `~`.
+
+A filter that the plan cannot fully read, such as one with `nw.all()` or `is_null`,
+gives the same result, but slower: the SDK reads every `obs` column, or it keeps every
+dataset without the catalog test. A filter column that a store does not hold raises
+ValueError. A filter that is not a `narwhals.Expr` raises TypeError.
+
+The result
+----------
 The result carries the counts in `X` and the pinned gene reference as `var`. Its `obs`
-has the columns that all selected stores hold. `uns["census2"]` has the sources, the
-releases among them, the number of catalog rows for the organism, and the number of
-stores opened. The cell
-key `(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
+has the columns that all stores with a selected cell hold. A categorical column has
+only the categories that the selected cells use. `uns["census2"]` has the sources, the
+releases among them, the number of catalog rows for the organism, the number of
+stores opened, and the number of them that the catalog proved whole. The cell key
+`(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
 `<dataset_id>_<observation_joinid>`. When no cell matches, `get_anndata` returns None.
 
 The stores hold only the counts. `layers=["normalized"]` adds the Census 1
@@ -33,10 +59,12 @@ in the same order, and concatenates by position. A store's `var` also marks the
 dataset's assayed genes in a `measured` column, and the result leaves that column out,
 because the result spans datasets.
 
+Other calls
+-----------
 `get_obs` returns the `obs` of the selected cells as a DataFrame. It reads no `X`,
 and `column_names` limits the columns that it reads.
 
-    obs = census.get_obs("homo_sapiens", {"tissue": "lung"}, column_names=["sex"])
+    obs = census.get_obs("homo_sapiens", lung, column_names=["sex"])
 
 `get_var` returns the `var` of an organism, which is the pinned gene reference as the
 stores hold it. It reads one store.
@@ -49,22 +77,19 @@ organism.
 
     presence = census.get_presence_matrix("homo_sapiens")
 
-`count_cells` counts the selected cells and opens no store. It sums the cell counts
-that each catalog row holds. Its filter takes the columns of
-`catalog.COUNTED` and `dataset_id`.
+`count_cells` counts the selected cells and opens no store. It evaluates the filter
+on the cell counts that each catalog row holds. Its filter takes the columns of
+`catalog.COUNTED`, `dataset_id`, and `is_primary_data`.
 
-    n = census.count_cells("homo_sapiens", {"cell_type": "neutrophil"})
+    n = census.count_cells("homo_sapiens", nw.col("cell_type") == "neutrophil")
 
 Each store's `obs` holds `dataset_id`, which the writer adds. The SDK refuses a
 store whose `dataset_id` differs from the dataset of its catalog row.
 """
 
-import functools
 import hashlib
 import io
-import operator
 import os
-import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
@@ -83,10 +108,10 @@ from census2_sdk import filter_expr, obs_read
 from census2_sdk import normalize as _normalize
 from census2_sdk import release as _release
 from census2_sdk import value_sets as _value_sets
-from census2_sdk.catalog import CanonicalFilter, Filter, open_store, unrecorded
+from census2_sdk.catalog import open_store, unrecorded
 from census2_sdk.filter_expr import Analysis
 from census2_sdk.gene_reference import ORGANISMS
-from census2_sdk.schema import MEASURED_COLUMN, MULTIVALUE_SEP, MULTIVALUED
+from census2_sdk.schema import MEASURED_COLUMN
 
 __all__ = [
     "Census",
@@ -145,13 +170,14 @@ class Census:
     def get_anndata(
         self,
         organism: str,
-        obs_filter: Filter | None = None,
+        obs_filter: nw.Expr | None = None,
         *,
         layers: Sequence[str] = (),
         max_workers: int = 1,
     ) -> anndata.AnnData | None:
-        """Return the selected cells of `organism` as one AnnData.
+        """Return the cells of `organism` where `obs_filter` is true, as one AnnData.
 
+        `obs_filter` is a boolean Narwhals expression, or None for every cell.
         Return None when no cell matches, whether or not the catalog excluded
         every store.
 
@@ -166,8 +192,7 @@ class Census:
         unknown = sorted(set(layers) - {"normalized"})
         if unknown:
             raise ValueError(f"no layer {unknown}; the one layer is 'normalized'")
-        expr = _mapping_filter(_catalog.canonicalize(obs_filter))
-        analysis = _plan(expr)
+        expr, analysis = obs_filter, _plan(obs_filter)
         rows = self._candidates(organism, expr, analysis)
         _check_composition(rows, ORGANISMS[organism]["version"])
 
@@ -205,7 +230,7 @@ class Census:
     def get_obs(
         self,
         organism: str,
-        obs_filter: Filter | None = None,
+        obs_filter: nw.Expr | None = None,
         *,
         column_names: Sequence[str] | None = None,
         max_workers: int = 1,
@@ -220,12 +245,11 @@ class Census:
         store, the SDK then reads only these columns, the filter columns,
         `dataset_id`, and `observation_joinid`. A store without a named column
         raises ValueError. Without `column_names`, the result has the columns that
-        all opened stores hold.
+        all stores with a selected cell hold.
 
         `max_workers` has the same function as in `get_anndata`.
         """
-        expr = _mapping_filter(_catalog.canonicalize(obs_filter))
-        analysis = _plan(expr)
+        expr, analysis = obs_filter, _plan(obs_filter)
         rows = self._candidates(organism, expr, analysis)
         _check_composition(rows, ORGANISMS[organism]["version"])
 
@@ -299,34 +323,27 @@ class Census:
         datasets = list(rows["dataset_id"].astype(str))
         return pd.DataFrame(np.stack(measured), index=datasets, columns=genes)
 
-    def count_cells(
-        self,
-        organism: str,
-        obs_filter: Filter | None = None,
-        *,
-        primary_only: bool = False,
-    ) -> int:
-        """Return the number of cells of `organism` that match `obs_filter`.
+    def count_cells(self, organism: str, obs_filter: nw.Expr | None = None) -> int:
+        """Return the number of cells of `organism` where `obs_filter` is true.
 
-        The SDK sums the cell counts in the catalog rows and opens no store. A
-        cell matches by the rule of `get_anndata`, and the catalog excludes the
-        same datasets. Thus, without `primary_only`, the count equals the `n_obs`
-        of the result of `get_anndata` when there is one. The count does not
-        apply the checks of design 4.3, because a count joins no matrices.
+        The SDK opens no store. Each catalog row holds the number of cells of each
+        combination of the counted values in its store, and the SDK evaluates the
+        filter once for each combination. A cell matches by the rule of
+        `get_anndata`, so the count equals the `n_obs` of the result of
+        `get_anndata` when there is one. The count does not apply the checks of
+        design 4.3, because a count joins no matrices.
 
-        The filter takes the columns of `catalog.COUNTED` and `dataset_id`, and a
-        filter on another column raises ValueError. With `primary_only`, the count
-        includes only the cells whose `is_primary_data` is true. A catalog without
-        the `cell_counts` column raises ValueError.
+        The filter takes the columns of `catalog.COUNTED`, `dataset_id`, and
+        `is_primary_data`. A filter on another column, or one whose columns the
+        plan cannot name, raises ValueError. A catalog without the `cell_counts`
+        column raises ValueError.
         """
-        expr = _mapping_filter(_catalog.canonicalize(obs_filter))
-        if primary_only:
-            primary = nw.col("is_primary_data")
-            expr = primary if expr is None else expr & primary
-        analysis = _plan(expr)
+        expr, analysis = obs_filter, _plan(obs_filter)
         counted = {"dataset_id", "is_primary_data", *_catalog.COUNTED}
         if analysis.columns is None:
-            raise ValueError("count_cells cannot name the columns of the filter")
+            raise ValueError(
+                "count_cells cannot name the columns of the filter; use get_anndata"
+            )
         uncounted = sorted(analysis.columns - counted)
         if uncounted:
             raise ValueError(f"the catalog counts no {uncounted}; use get_anndata")
@@ -434,31 +451,9 @@ def _check_reference(rows: pd.DataFrame, pinned: str) -> None:
 _EVERY = Analysis(frozenset(), True, frozenset())
 
 
-def _plan(expr: nw.Expr | None) -> Analysis:
-    return _EVERY if expr is None else filter_expr.analyze(expr)
-
-
-# RE2 takes a backslash before a punctuation character as that character.
-_RE2_SPECIAL = re.compile(r"([\\.+*?()|\[\]{}^$])")
-
-
-def _mapping_filter(obs_filter: CanonicalFilter) -> nw.Expr | None:
-    """The expression of a mapping filter, or None for every cell.
-
-    A cell matches when each column holds one of its values. A multi-valued column
-    matches a member of the cell's value, with the space around each member stripped.
-    """
-    terms = []
-    for column, wanted in obs_filter.items():
-        values = sorted(wanted)
-        if column in MULTIVALUED:
-            sep = _RE2_SPECIAL.sub(r"\\\1", MULTIVALUE_SEP)
-            either = "|".join(_RE2_SPECIAL.sub(r"\\\1", v) for v in values)
-            pattern = rf"(?:^|{sep})\s*(?:{either})\s*(?:{sep}|$)"
-            terms.append(nw.col(column).cast(nw.String).str.contains(pattern))
-        else:
-            terms.append(nw.col(column).is_in(values))
-    return functools.reduce(operator.and_, terms) if terms else None
+def _plan(obs_filter: nw.Expr | None) -> Analysis:
+    """The plan of a filter. A filter that is not an expression raises TypeError."""
+    return _EVERY if obs_filter is None else filter_expr.analyze(obs_filter)
 
 
 def _n_obs(obs: zarr.Group) -> int:

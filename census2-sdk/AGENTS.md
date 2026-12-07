@@ -10,8 +10,8 @@ This file records the sharp edges of the code, and the scaffolding that the writ
 
 - The catalog holds the distinct values of each indexed column as a list of strings. The bitmaps of
   design 2.2 replace the lists when the catalog size matters.
-- The catalog holds no numeric ranges and the filter accepts no numeric column. The stores hold no
-  `raw_sum`, `nnz`, or the other three columns of design 2.1.
+- The catalog holds no numeric ranges. The catalog test treats a numeric column, such as `nnz`, as
+  unknown, so a filter on it keeps each dataset that its other columns do not exclude.
 
 ## The catalog builder
 
@@ -100,6 +100,19 @@ and `indices` of the selected rows, so a query does not load the whole `X`. `var
 `read_lazy` is not used because it does not round-trip in anndata 0.13 (see the writer's
 `AGENTS.md`).
 
+## The filter
+
+The core of the SDK is untyped and complete. `get_anndata`, `get_obs`, and `count_cells` take any
+boolean `narwhals.Expr`, or None. Each capability works for an expression that a user writes by
+hand with `nw.col`, so the core has no query class and no expression helpers. Its tests build
+their filters from `nw.col` only.
+
+`census2_sdk.filter_expr` plans and evaluates a filter. The plan reads the private nodes of a
+Narwhals expression (`narwhals._expression_parsing`). This module is the only one that imports
+them, so a change in Narwhals touches one file. A node that the plan does not know gives an
+unknown plan, and the SDK then reads every column and skips the catalog test. The result stays
+correct, and only the speed changes.
+
 ## The catalog test
 
 `census2_sdk.value_sets` tests a filter against the catalog with the filter itself. For each row
@@ -107,8 +120,7 @@ of the organism, it makes a table of every combination of the row's value sets, 
 of the filter, and Narwhals evaluates the filter on all the tables at once. A column without a
 value set is a null of its schema type. A row where every combination is false is excluded, and a
 row where every combination is true and no column is unknown is whole: the SDK reads no filter
-column of its store. This one test replaces the mapping test of the hints, and it also prunes `|`
-and `~`.
+column of its store. The test also prunes `|` and `~`.
 
 The test needs a filter whose columns the plan names and whose every operation gives null for a
 null input. For another filter, or when the evaluation raises, every row of the organism stays

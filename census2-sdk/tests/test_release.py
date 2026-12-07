@@ -18,6 +18,7 @@ import anndata
 import build_catalog
 import build_release
 import census2_dataset_writer
+import narwhals as nw
 import numpy as np
 import pandas as pd
 import pytest
@@ -26,6 +27,7 @@ from test_sdk import (
     STORES,
     X,
     make_store,
+    member,
     one_store_catalog,
     query,
     same,
@@ -97,9 +99,10 @@ def test_a_manifest_gives_the_results_of_the_live_catalog(
     pinned = census2_sdk.open_census([manifest])
     current = census2_sdk.open_census([live["catalog"]])
 
-    result = query(pinned, {"tissue": "lung"})
-    same(result, query(current, {"tissue": "lung"}))
-    for obs_filter in (None, {"tissue": "lung"}, {"disease": "flu"}):
+    lung = nw.col("tissue") == "lung"
+    result = query(pinned, lung)
+    same(result, query(current, lung))
+    for obs_filter in (None, lung, member("disease", "flu")):
         want = current.count_cells("homo_sapiens", obs_filter)
         assert pinned.count_cells("homo_sapiens", obs_filter) == want
     assert pinned.count_cells("homo_sapiens") == 75
@@ -109,7 +112,7 @@ def test_a_manifest_gives_the_results_of_the_live_catalog(
     assert result.uns["census2"]["sources"] == [str(manifest)]
     assert result.uns["census2"]["stores_in_catalog"] == 3
     # A catalog is not a release.
-    assert query(current, {"tissue": "lung"}).uns["census2"]["releases"] == {}
+    assert query(current, lung).uns["census2"]["releases"] == {}
 
 
 def test_a_manifest_and_a_catalog_compose(
@@ -124,7 +127,7 @@ def test_a_manifest_and_a_catalog_compose(
     )
 
     assert census.count_cells("homo_sapiens") == 75 + 8
-    result = query(census, {})
+    result = query(census, None)
     assert result.n_obs == 75 + 8
     assert set(result.obs["dataset_id"]) == {*STORES, "ds-lab"}
     assert result.uns["census2"]["stores_opened"] == 4
@@ -317,7 +320,7 @@ def test_a_missing_store_fails_the_query(live: dict[str, Path]) -> None:
         for part in (str(store), "ds-b", str(manifest)):
             assert part in str(error.value)
     # A query that excludes the dataset does not open its store.
-    assert query(census, {"dataset_id": "ds-a"}).n_obs == 30
+    assert query(census, nw.col("dataset_id") == "ds-a").n_obs == 30
 
 
 # --- the release builder -------------------------------------------------------
@@ -524,15 +527,16 @@ def test_each_organism_has_its_presence_store(live: dict[str, Path]) -> None:
 
 def test_a_later_write_does_not_change_the_release(live: dict[str, Path]) -> None:
     manifest = built(live) / release.MANIFEST_NAME
-    before = query(census2_sdk.open_census([manifest]), {"tissue": "lung"})
+    lung = nw.col("tissue") == "lung"
+    before = query(census2_sdk.open_census([manifest]), lung)
     # The live catalog matches the release until the next write.
-    same(before, query(census2_sdk.open_census([live["catalog"]]), {"tissue": "lung"}))
+    same(before, query(census2_sdk.open_census([live["catalog"]]), lung))
 
     adata = make_store("ds-new", 9, REFERENCE_IDS[:4], ["lung"], ["normal"], 41)
     add_store(live, adata, "ds-new")
 
     pinned = census2_sdk.open_census([manifest])
-    after = query(pinned, {"tissue": "lung"})
+    after = query(pinned, lung)
     same(before, after)
     assert after.n_obs == before.n_obs
     assert after.uns["census2"]["stores_in_catalog"] == 3

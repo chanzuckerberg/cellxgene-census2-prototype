@@ -42,10 +42,6 @@ def _require_obstore() -> None:
         raise ImportError("a remote URI needs obstore: pip install 'census2-sdk[s3]'")
 
 
-Filter = Mapping[str, str | Iterable[str]]
-# A filter after `canonicalize`: one set of accepted values for each column.
-CanonicalFilter = dict[str, frozenset[str]]
-
 # Design 2.2: the 18 indexed columns.
 PAIRS = (
     "assay",
@@ -140,19 +136,6 @@ def open_store(
         store = (bucket_clients or {}).get(bucket) or client(bucket)
         return zarr.open_group(store, path=path, mode="r")
     return zarr.open_group(str(uri), mode="r")
-
-
-def canonicalize(obs_filter: Filter | None) -> CanonicalFilter:
-    """One set of accepted values for each column. Refuse a column that is not indexed."""
-    canonical: CanonicalFilter = {}
-    for column, value in (obs_filter or {}).items():
-        if column != "dataset_id" and column not in INDEXED:
-            raise ValueError(
-                f"{column!r} is not a catalog column; use one of {INDEXED}"
-            )
-        wanted = {value} if isinstance(value, str) else {str(v) for v in value}
-        canonical[column] = frozenset(wanted)
-    return canonical
 
 
 Source = str | os.PathLike[str] | io.BytesIO

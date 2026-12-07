@@ -26,7 +26,7 @@ dependencies = [
     # The catalog is Parquet. pandas reads and writes it through pyarrow.
     "pyarrow>=15",
     # The obs filter is a Narwhals expression, which the SDK evaluates on pyarrow
-    # tables. Narwhals has no dependencies and ships its types. obs_filter.py reads
+    # tables. Narwhals has no dependencies and ships its types. filter_expr.py reads
     # its private expression nodes, so the lower bound is the version it was tested
     # on.
     "narwhals>=2.30",

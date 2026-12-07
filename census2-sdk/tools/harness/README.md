@@ -125,12 +125,12 @@ The driver prints one line for each query:
 | `unsupported` | The SDK cannot express the query. The line names the reason and the task that adds what the query needs. An unsupported query does not fail the run. |
 | `skip` | The catalog holds no store of the experiment's clamp sample |
 
-The adapter translates equality and membership clauses into the SDK's filter mapping and
-adds the clamp as a `dataset_id` filter. A `get_obs` query asks the SDK for the columns
+The adapter translates equality and membership clauses on the `obs` columns into a
+Narwhals expression, and adds the clamp as a `dataset_id` term. A `get_obs` query asks the SDK for the columns
 that the oracle runner asks Census 1 for. A `get_var` query has no clamp, as in the oracle
 runner. The SDK has no var filter, so the adapter applies a var filter of one equality or
-membership clause to the result after the read. A numeric or `!=` clause and a column
-that the catalog does not index are unsupported.
+membership clause to the result after the read. The adapter does not yet translate a
+numeric or `!=` clause, so such a query is unsupported.
 
 A presence query has no clamp either, so the SDK's `get_presence_matrix` opens every store
 of the organism. The adapter reads 32 stores at the same time (`PRESENCE_WORKERS`). The

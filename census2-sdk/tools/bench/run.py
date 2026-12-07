@@ -35,6 +35,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
+import narwhals as nw
 import pandas as pd
 import zarr
 import zarr.storage
@@ -253,10 +254,10 @@ def run(
 
     if shape in ("single", "cell_type"):
         if shape == "single":
-            obs_filter: dict[str, Any] = {"dataset_id": str(rows["dataset_id"].iloc[0])}
+            obs_filter = nw.col("dataset_id") == str(rows["dataset_id"].iloc[0])
         else:
             cell_type = cell_type or pick_cell_type(source_rows(rows))
-            obs_filter = {"cell_type": cell_type}
+            obs_filter = nw.col("cell_type") == cell_type
             record["cell_type"] = cell_type
         # The SDK imports open_store by name, so patch both names, and restore them.
         original = _catalog.open_store
