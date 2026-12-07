@@ -91,23 +91,29 @@ def test_restrict_genes_keeps_var_and_layer_columns_aligned() -> None:
     assert kept.toarray().tolist() == [[1, 3], [0, 6]]
 
 
-def test_owner_names_the_task_that_removes_a_finding() -> None:
+def test_owner_names_the_component_that_removes_a_finding() -> None:
     assert (
         owner(Finding("column-set", "obs.raw_sum", "present on left only"), set())[0]
-        == "4.5"
+        == "writer harmonization"
     )
     assert (
         owner(Finding("column-set", "obs.leiden", "present on right only"), set())[0]
-        == "4.4"
+        == "writer obs columns"
     )
     assert (
         owner(Finding("column-set", "X.normalized", "present on left only"), set())[0]
-        == "4.13"
+        == "normalized layer"
     )
     tissue = Finding("strict-subset", "obs", "right is a strict subset")
-    assert owner(tissue, {"tissue_general_ontology_term_id", "dataset_id"})[0] == "4.5"
-    assert owner(Finding("value", "X.raw", "cell x gene"), set())[0] == "6.2"
-    assert owner(Finding("value", "obs.donor_id", "identity x"), set())[0] == "6.2"
+    assert (
+        owner(tissue, {"tissue_general_ontology_term_id", "dataset_id"})[0]
+        == "writer harmonization"
+    )
+    assert owner(Finding("value", "X.raw", "cell x gene"), set())[0] == "harness triage"
+    assert (
+        owner(Finding("value", "obs.donor_id", "identity x"), set())[0]
+        == "harness triage"
+    )
 
 
 def test_clauses_split_outside_quotes_and_brackets() -> None:
@@ -309,7 +315,7 @@ def test_run_one_names_the_owner_of_an_unsupported_query(
     """A numeric clause waits for the filter interface. Triage takes any other reason."""
     numeric = replace(QUERY, obs_filter="nnz >= 500")
     record = _run_one(tmp_path, numeric, object(), {})
-    assert (record["status"], record["owner"]) == ("unsupported", "6.7")
+    assert (record["status"], record["owner"]) == ("unsupported", "filter interface")
     spatial = replace(QUERY, modality="census_spatial_sequencing")
     record = run_one(
         spatial,
@@ -319,7 +325,7 @@ def test_run_one_names_the_owner_of_an_unsupported_query(
         {"census_spatial_sequencing/homo_sapiens": PINS},
         {"census_spatial_sequencing/homo_sapiens": {"dataset_ids": ["d1"]}},
     )
-    assert (record["status"], record["owner"]) == ("unsupported", "6.2")
+    assert (record["status"], record["owner"]) == ("unsupported", "harness triage")
     assert "no spatial experiment" in record["reason"]
 
 
@@ -389,8 +395,10 @@ def _another_type(census: census2_sdk.Census, sdk: Arrays) -> Arrays:
 @pytest.mark.parametrize(
     ("obs_filter", "row_owner"),
     [
-        ("tissue == 'brain'", "6.2"),  # the catalog excludes every store
-        ("tissue_general == 'lung'", "4.5"),  # the stores open, and no cell matches
+        # The catalog excludes every store.
+        ("tissue == 'brain'", "harness triage"),
+        # The stores open, and no cell matches.
+        ("tissue_general == 'lung'", "writer harmonization"),
     ],
 )
 @pytest.mark.parametrize(

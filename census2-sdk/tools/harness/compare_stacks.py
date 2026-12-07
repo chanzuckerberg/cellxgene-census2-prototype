@@ -3,7 +3,7 @@
 For each bound query, the driver loads the recorded Census 1 result, answers the query
 through `sdk_adapter`, and runs the comparator. It prints one status line for
 each query (the harness README lists the five statuses). It writes every finding to a
-JSON record, with the task that owns it, and exits 1 on a failure.
+JSON record, with the component that owns it, and exits 1 on a failure.
 
 Run from `census2-sdk/tools/` with the stores' credentials in the environment:
 
@@ -54,37 +54,41 @@ from harness.corpus import BoundQuery, expand, load_values
 HERE = pathlib.Path(__file__).parent
 MANIFEST = HERE / "snapshot_manifest.json"
 
-# The task that owns each kind of finding: (where pattern, task, reason). First match wins.
+# The component that owns each kind of finding: (where pattern, owner, reason). First match wins.
 OWNERS: tuple[tuple[str, str, str], ...] = (
     (
         r"^obs\.(raw_sum|nnz|raw_mean_nnz|raw_variance_nnz|n_measured_vars)$",
-        "4.5",
+        "writer harmonization",
         "per-cell statistics that the writer computes",
     ),
-    (r"^obs\.tissue_general", "4.5", "tissue_general, which the writer derives"),
-    (r"^X\.normalized$", "4.13", "the normalized layer"),
+    (
+        r"^obs\.tissue_general",
+        "writer harmonization",
+        "tissue_general, which the writer derives",
+    ),
+    (r"^X\.normalized$", "normalized layer", "the normalized layer"),
     (
         r"^var\.(nnz|n_measured_obs)$",
-        "4.14",
+        "release builder",
         "corpus aggregates that the release builder sums from the per-dataset files",
     ),
     (
         r"^var\.feature_version$",
-        "4.2",
+        "gene reference",
         "a column of the pinned reference that Census 1 drops",
     ),
     (
         r"^var genes, SDK only$",
-        "4.2",
+        "gene reference",
         "genes of the pinned reference that the Census 1 build does not hold",
     ),
-    (r"^obs\.", "4.4", "the obs columns that a store keeps"),
+    (r"^obs\.", "writer obs columns", "the obs columns that a store keeps"),
 )
 COLUMN_RULES = {r"^obs\."}  # these rules apply to column-set findings only
 SDK_ONLY_GENES = "var genes, SDK only"
-# The task that adds what an unsupported query needs: (reason pattern, task).
+# The component that adds what an unsupported query needs: (reason pattern, owner).
 UNSUPPORTED_OWNERS: tuple[tuple[str, str], ...] = (
-    (r"takes equality and membership only", "6.7"),
+    (r"takes equality and membership only", "filter interface"),
 )
 
 # The declared expected differences: (kind, where pattern, detail pattern, reason).
@@ -168,19 +172,22 @@ def expected(finding: Finding, census1: Arrays, sdk: Arrays) -> str | None:
 
 
 def owner(finding: Finding, row_columns: set[str]) -> tuple[str, str]:
-    """The task that owns `finding`. A row-set finding takes the owner of its filter."""
+    """The component that owns `finding`. A row-set finding takes the owner of its filter."""
     where = finding.where
     if finding.kind in {"row-set", "strict-subset"} and where == "obs":
         for column in sorted(row_columns):
             if column.startswith("tissue_general"):
-                return "4.5", "the filter names tissue_general, which the stores lack"
-        return "6.2", "row sets differ; triage"
-    for pattern, task, reason in OWNERS:
+                return (
+                    "writer harmonization",
+                    "the filter names tissue_general, which the stores lack",
+                )
+        return "harness triage", "row sets differ; triage"
+    for pattern, who, reason in OWNERS:
         if pattern in COLUMN_RULES and finding.kind != "column-set":
             continue
         if re.search(pattern, where):
-            return task, reason
-    return "6.2", "triage"
+            return who, reason
+    return "harness triage", "triage"
 
 
 def drop_soma_joinid(arrays: Arrays) -> Arrays:
@@ -340,7 +347,8 @@ def run_one(
         sdk, notes = sdk_adapter.answer(query, census, clamp, pins)
     except sdk_adapter.Unsupported as reason:
         who = next(
-            (task for p, task in UNSUPPORTED_OWNERS if re.search(p, str(reason))), "6.2"
+            (who for p, who in UNSUPPORTED_OWNERS if re.search(p, str(reason))),
+            "harness triage",
         )
         record.update(status="unsupported", reason=str(reason), owner=who)
         return record
