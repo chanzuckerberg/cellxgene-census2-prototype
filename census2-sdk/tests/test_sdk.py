@@ -9,6 +9,7 @@ reference genes, so the others are zero columns.
 
 import shutil
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -273,12 +274,13 @@ def test_concurrent_reads_match_one_at_a_time(
 
     def overlapping(
         row: dict[str, Any],
-        canonical: Any,
+        expr: Any,
+        analysis: Any,
         layers: Any = (),
         bucket_clients: Any = None,
-    ) -> anndata.AnnData:
+    ) -> anndata.AnnData | None:
         all_running.wait()
-        part = read_store(row, canonical, layers, bucket_clients)
+        part = read_store(row, expr, analysis, layers, bucket_clients)
         position = order.index(row["dataset_id"])
         if position + 1 < len(order):
             assert done[order[position + 1]].wait(timeout=10)
@@ -424,13 +426,11 @@ def test_row_without_a_recorded_reference_refused(tmp_path: Path) -> None:
         census.get_anndata("homo_sapiens")
 
 
-def test_absent_column_selects_no_cells(corpus: dict[str, Path]) -> None:
-    """The catalog keeps a store whose obs lacks the column; the read then matches none.
-
-    The result is None, as when the catalog excludes every store.
-    """
+def test_absent_column_raises(corpus: dict[str, Path]) -> None:
+    """The catalog keeps a store whose obs lacks the column; the read then raises."""
     census = census2_sdk.open_census([corpus["catalog"]])
-    assert census.get_anndata("homo_sapiens", {"tissue_general": "lung"}) is None
+    with pytest.raises(ValueError, match=r"obs has no column \['tissue_general'\]"):
+        census.get_anndata("homo_sapiens", {"tissue_general": "lung"})
 
 
 def test_catalog_without_a_column_keeps_the_dataset(
@@ -489,21 +489,51 @@ def test_filter_values_can_be_any_iterable(corpus: dict[str, Path]) -> None:
     same(result, expected(corpus, {"tissue": ["lung", "kidney"]}))
 
 
+class LoggedStore(zarr.storage.WrapperStore[Any]):
+    """A local store that records the key of each read in `keys`."""
+
+    keys: list[str]
+
+    async def get(self, key: str, prototype: Any, byte_range: Any = None) -> Any:
+        self.keys.append(key)
+        return await self._store.get(key, prototype, byte_range)
+
+    async def get_partial_values(
+        self, prototype: Any, key_ranges: Iterable[tuple[str, Any]]
+    ) -> list[Any]:
+        key_ranges = list(key_ranges)
+        self.keys.extend(key for key, _ in key_ranges)
+        return list(await self._store.get_partial_values(prototype, key_ranges))
+
+
+def log_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Open each store through a `LoggedStore`, and return the list of its keys."""
+    keys: list[str] = []
+
+    def logged(uri: Any, bucket_clients: Any = None) -> zarr.Group:
+        store = LoggedStore(zarr.storage.LocalStore(str(uri), read_only=True))
+        store.keys = keys
+        return zarr.open_group(store, mode="r")
+
+    monkeypatch.setattr(census2_sdk, "open_store", logged)
+    return keys
+
+
+def read_arrays(keys: list[str]) -> set[str]:
+    """The arrays whose chunks a store read took, as `obs/tissue/codes`."""
+    return {k.rsplit("/c/", 1)[0] for k in keys if "/c/" in k}
+
+
 def test_obs_index_is_not_read(
     corpus: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The SDK decodes no source cell name, and no key of a dropped cell."""
-    names: list[str] = []
-
-    def spy(elem: Any) -> Any:
-        names.append(elem.name)
-        return read_elem(elem)
-
-    monkeypatch.setattr(census2_sdk, "read_elem", spy)
+    """The SDK decodes no source cell name."""
+    keys = log_reads(monkeypatch)
     query(census2_sdk.open_census([corpus["catalog"]]), {"tissue": "lung"})
-    # A read of the whole group would decode the index too.
-    assert "/obs/dataset_id" in names
-    assert not {"/obs", "/obs/_index", "/obs/observation_joinid"} & set(names)
+    read = read_arrays(keys)
+    assert not [k for k in read if k.startswith("obs/_index")]
+    assert "obs/observation_joinid/values" in read
+    assert "obs/dataset_id/codes" in read
 
 
 @pytest.mark.parametrize("unused", [False, True])
@@ -512,29 +542,26 @@ def test_categories_come_from_the_catalog_row(
 ) -> None:
     """A listed column reads only its codes, and equals the column that anndata reads.
 
-    A store with a category that the row does not list keeps anndata's read.
+    A store with a category that the row does not list reads its categories. The
+    result keeps only the categories in use.
     """
     adata = make_store("ds-c", 8, REFERENCE_IDS[:3], ["lung"], ["normal"], 4)
     values = ["lung", "kidney", None, "lung", "heart", None, "kidney", "lung"]
     tissue = pd.Categorical(values)
     adata.obs["tissue"] = tissue.add_categories(["liver"]) if unused else tissue
     path = one_store_catalog(tmp_path, adata, "ds-c")
-    names: list[str] = []
-
-    def spy(elem: Any) -> Any:
-        names.append(elem.name)
-        return read_elem(elem)
-
-    monkeypatch.setattr(census2_sdk, "read_elem", spy)
+    keys = log_reads(monkeypatch)
     result = census2_sdk.open_census([path]).get_anndata("homo_sapiens")
     assert result is not None
-    assert ("/obs/tissue" in names) == unused
-    assert "/obs/disease" not in names
+    read = read_arrays(keys)
+    assert ("obs/tissue/categories" in read) == unused
+    assert "obs/disease/categories" not in read
+    assert "obs/dataset_id/categories" in read  # the check of the dataset
     store = zarr.open_group(tmp_path / "out" / "v-ds-c.zarr", mode="r")
     stored = cast("pd.DataFrame", read_elem(store["obs"]))
     for column in ("tissue", "disease"):
         pd.testing.assert_extension_array_equal(
-            result.obs[column].array, stored[column].array
+            result.obs[column].array, stored[column].array.remove_unused_categories()
         )
     assert int(result.obs["tissue"].isna().sum()) == 2
 
@@ -577,16 +604,14 @@ def test_cell_key_checked_on_kept_cells(
     assert node.attrs["encoding-type"] == encoding
     column: Any = read_elem(node)
     stored = column.dtype
-    if encoding == "nullable-string-array":
-        # An empty selection of a string column reads no key data.
-        monkeypatch.setattr(census2_sdk, "read_elem", None)
-    assert census2_sdk._read_column_rows(node, np.array([], dtype=int)).dtype == stored
-    monkeypatch.undo()
+    empty = census2_sdk.obs_read.take_rows(node, np.array([], dtype=int))
+    assert str(empty.dtype) == str(stored)
     census = census2_sdk.open_census([catalog])
     result = census.get_anndata("homo_sapiens", {"tissue": "lung"})
     assert result is not None
     assert list(result.obs["observation_joinid"]) == ["l", "m"]
-    assert result.obs["observation_joinid"].dtype == stored
+    # A categorical key keeps only the categories of the kept cells.
+    assert str(result.obs["observation_joinid"].dtype) == str(stored)
     for tissue in ("kidney", "heart"):
         with pytest.raises(ValueError, match="null or not unique"):
             census.get_anndata("homo_sapiens", {"tissue": tissue})
@@ -618,7 +643,7 @@ def test_string_rows_equal_the_anndata_read(
 
         monkeypatch.setattr(pa, "array", refuse)
     rows = np.array([0, 2, 3])
-    got = census2_sdk._read_column_rows(node, rows)
+    got = census2_sdk.obs_read.take_rows(node, rows)
     monkeypatch.undo()
     want: Any = read_elem(node)
     assert got.dtype == want.dtype
@@ -641,7 +666,7 @@ def test_malformed_store_refused(tmp_path: Path) -> None:
     key.create_group("values")
     key.create_array("mask", shape=(1,), dtype="bool")
     with pytest.raises(TypeError, match="/key must hold a values and a mask array"):
-        census2_sdk._read_column_rows(key, np.array([0]))
+        census2_sdk.obs_read.take_rows(key, np.array([0]))
     with pytest.raises(ValueError, match="needs feature_length"):
         census2_sdk.normalize.normalized(sp.csr_matrix([[1]]), np.array([True]), None)
 
@@ -697,19 +722,6 @@ def test_null_is_not_a_value(corpus: dict[str, Path], tmp_path: Path) -> None:
     assert query(census, {"tissue": "lung"}).n_obs == 4
 
 
-def test_mask_by_category_equals_mask_by_cell() -> None:
-    """The categorical path and the per-cell fallback apply the same rule."""
-    disease = ["normal || flu", "flu", None, "normal", "cold"]
-    obs = pd.DataFrame({"disease": pd.Categorical(disease)})
-    wanted = {"disease": frozenset({"flu"})}
-    expected = np.array([True, True, False, False, False])
-    assert (census2_sdk._mask(obs, wanted) == expected).all()
-    obs["disease"] = obs["disease"].astype(object)
-    assert (census2_sdk._mask(obs, wanted) == expected).all()
-    empty = pd.DataFrame({"disease": pd.Categorical([None, None])})
-    assert not census2_sdk._mask(empty, wanted).any()
-
-
 def test_recorded_reference_must_match_the_pin(
     corpus: dict[str, Path], tmp_path: Path
 ) -> None:
@@ -735,7 +747,6 @@ COUNT_FILTERS: list[dict[str, Any]] = [
     {"dataset_id": "ds-b", "tissue": "lung"},
     {"assay_ontology_term_id": "EFO:0009922"},
     {"tissue": "brain"},  # no store holds the value
-    {"cell_type": "T cell"},  # no store holds the column
 ]
 
 
@@ -747,6 +758,14 @@ def test_count_cells_equals_the_query(
     result = census.get_anndata("homo_sapiens", obs_filter)
     want = 0 if result is None else result.n_obs
     assert census.count_cells("homo_sapiens", obs_filter) == want
+
+
+def test_count_cells_of_a_column_that_no_store_holds(corpus: dict[str, Path]) -> None:
+    """The count is zero; a read of the stores raises, because they lack the column."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    assert census.count_cells("homo_sapiens", {"cell_type": "T cell"}) == 0
+    with pytest.raises(ValueError, match="obs has no column"):
+        census.get_anndata("homo_sapiens", {"cell_type": "T cell"})
 
 
 def test_cell_counts_add_up_to_n_obs(corpus: dict[str, Path]) -> None:
@@ -1059,13 +1078,7 @@ def test_get_obs_reads_the_named_columns_only(
     census = census2_sdk.open_census([corpus["catalog"]])
     full = census.get_obs("homo_sapiens", {"tissue": "lung"})
     assert full is not None
-    names: list[str] = []
-
-    def spy(elem: Any) -> Any:
-        names.append(elem.name)
-        return read_elem(elem)
-
-    monkeypatch.setattr(census2_sdk, "read_elem", spy)
+    keys = log_reads(monkeypatch)
     columns = ["disease", "dataset_id", "disease"]  # a repeated name counts once
     obs = census.get_obs("homo_sapiens", {"tissue": "lung"}, column_names=columns)
     assert obs is not None
@@ -1073,7 +1086,9 @@ def test_get_obs_reads_the_named_columns_only(
     # The SDK reads the filter column `tissue` and leaves it out of the result.
     # It reads no column that the call does not need.
     assert "is_primary_data" in full.columns
-    assert "/obs/is_primary_data" not in names
+    read = read_arrays(keys)
+    assert "obs/tissue/codes" in read
+    assert not [k for k in read if k.startswith("obs/is_primary_data")]
     with pytest.raises(ValueError, match=r"v-ds-a.zarr: obs has no column \['donor"):
         census.get_obs("homo_sapiens", column_names=["tissue", "donor_id"])
 
@@ -1083,7 +1098,8 @@ def test_get_obs_returns_none_and_applies_the_checks(
 ) -> None:
     census = census2_sdk.open_census([corpus["catalog"]])
     assert census.get_obs("homo_sapiens", {"tissue": "brain"}) is None
-    assert census.get_obs("homo_sapiens", {"tissue_general": "lung"}) is None
+    with pytest.raises(ValueError, match="obs has no column"):
+        census.get_obs("homo_sapiens", {"tissue_general": "lung"})
     frame = catalog.load(corpus["catalog"])
     frame.loc[frame["dataset_id"] == "ds-a", "spatial"] = True
     frame.to_parquet(tmp_path / "catalog.parquet", index=False)

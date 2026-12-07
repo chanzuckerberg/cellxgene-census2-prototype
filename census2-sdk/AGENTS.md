@@ -96,9 +96,27 @@ does not remap genes.
 ## Sharp edges: anndata and zarr
 
 `anndata.io.sparse_dataset` over a CSR group reads the full `indptr`. It then reads only the `data`
-and `indices` of the selected rows, so a query does not load the whole `X`. `obs` and `var` are read
-whole. `read_lazy` is not used because it does not round-trip in
-anndata 0.13 (see the writer's `AGENTS.md`).
+and `indices` of the selected rows, so a query does not load the whole `X`. `var` is read whole.
+`read_lazy` is not used because it does not round-trip in anndata 0.13 (see the writer's
+`AGENTS.md`).
+
+## The obs read
+
+`census2_sdk.obs_read` reads `obs` columns with zarr directly, by anndata's on-disk format, and not
+with `read_elem`. A store read has two rounds:
+
+1. The SDK reads the columns of the filter and evaluates it. A categorical column gives only its
+   codes when the store has as many categories as the catalog row lists: the store format gives a
+   categorical column its observed values, sorted, as its categories, so the row's sorted list is
+   the categories. `dataset_id` is not in the catalog's value sets, so it reads its own categories.
+2. For the kept cells only, the SDK reads the other columns of the result, `dataset_id` for its
+   check, and the cell key. A categorical column of the result holds only the categories that the
+   kept cells use.
+
+A store that keeps no cell stops after round 1. It reads no other column and no `X`, and the checks
+of its `dataset_id` and its cell key do not run, because it adds nothing to the result. The number
+of cells of a store comes from the metadata of the `obs` index, so a store that the filter does not
+read needs no column read for it. A filter column that a store does not hold raises `ValueError`.
 
 zarr has no S3 client. A remote URI goes through `zarr.storage.ObjectStore` over `obstore`, as in
 the writer. `obstore` reads credentials from the environment and not from an AWS profile, so export

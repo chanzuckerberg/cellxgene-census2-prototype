@@ -59,14 +59,18 @@ Each store's `obs` holds `dataset_id`, which the writer adds. The SDK refuses a
 store whose `dataset_id` differs from the dataset of its catalog row.
 """
 
+import functools
 import hashlib
 import io
+import operator
 import os
+import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import anndata
+import narwhals as nw
 import numpy as np
 import pandas as pd
 import pyarrow as pa  # type: ignore[import-untyped]  # pyarrow has no types
@@ -75,11 +79,13 @@ import zarr
 from anndata.io import read_elem, sparse_dataset
 
 from census2_sdk import catalog as _catalog
+from census2_sdk import filter_expr, obs_read
 from census2_sdk import normalize as _normalize
 from census2_sdk import release as _release
-from census2_sdk.catalog import CanonicalFilter, Filter, members, open_store, unrecorded
+from census2_sdk.catalog import CanonicalFilter, Filter, open_store, unrecorded
+from census2_sdk.filter_expr import Analysis
 from census2_sdk.gene_reference import ORGANISMS
-from census2_sdk.schema import MEASURED_COLUMN
+from census2_sdk.schema import MEASURED_COLUMN, MULTIVALUE_SEP, MULTIVALUED
 
 __all__ = [
     "Census",
@@ -160,36 +166,40 @@ class Census:
         if unknown:
             raise ValueError(f"no layer {unknown}; the one layer is 'normalized'")
         canonical = _catalog.canonicalize(obs_filter)
+        expr = _mapping_filter(canonical)
+        analysis = _plan(expr)
         rows = _catalog.exclude(self.catalog, organism, canonical)
+        rows = rows.assign(whole=expr is None)
         _check_composition(rows, ORGANISMS[organism]["version"])
 
         records = cast("list[dict[str, Any]]", rows.to_dict("records"))
-        uris = list(rows["store_uri"].astype(str))
-        bucket_clients = _catalog.clients(uris)
+        bucket_clients = _catalog.clients(rows["store_uri"].astype(str))
         # The default is one store at a time. Raise it after the store-count benchmark.
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             parts = list(
                 pool.map(
-                    lambda row: _read_store(row, canonical, layers, bucket_clients),
+                    lambda row: _read_store(
+                        row, expr, analysis, layers, bucket_clients
+                    ),
                     records,
                 )
             )
-        _check_var(parts, uris)
-        if not sum(part.n_obs for part in parts):
+        kept = [(p, r) for p, r in zip(parts, records, strict=True) if p is not None]
+        if not kept:
             return None
-        # Zero-row parts stay in, so the obs schema is the columns that all
-        # opened stores hold.
-        result = anndata.concat(parts, join="inner")
+        _check_var([p for p, _ in kept], [str(r["store_uri"]) for _, r in kept])
+        result = anndata.concat([p for p, _ in kept], join="inner")
         if not result.obs_names.is_unique:
             raise SourceConflict("the cell key is not unique across the result")
         # Each part carries only the var index. The stores record one reference
         # version and one index, so the first store supplies the var columns.
-        result.var = _read_var(records[0], bucket_clients)
+        result.var = _read_var(kept[0][1], bucket_clients)
         result.uns["census2"] = {
             "sources": self.sources,
             "releases": dict(self.releases),
             "stores_in_catalog": int((self.catalog["organism"] == organism).sum()),
             "stores_opened": len(rows),
+            "stores_whole": int(rows["whole"].sum()),
         }
         return result
 
@@ -216,21 +226,23 @@ class Census:
         `max_workers` has the same function as in `get_anndata`.
         """
         canonical = _catalog.canonicalize(obs_filter)
+        expr = _mapping_filter(canonical)
+        analysis = _plan(expr)
         rows = _catalog.exclude(self.catalog, organism, canonical)
+        rows = rows.assign(whole=expr is None)
         _check_composition(rows, ORGANISMS[organism]["version"])
 
         records = cast("list[dict[str, Any]]", rows.to_dict("records"))
         bucket_clients = _catalog.clients(rows["store_uri"].astype(str))
 
-        def read(row: dict[str, Any]) -> anndata.AnnData:
+        def read(row: dict[str, Any]) -> anndata.AnnData | None:
             group = _open_row_store(row, bucket_clients)
-            return anndata.AnnData(
-                obs=_read_obs(group, row, canonical, column_names)[0]
-            )
+            read = _read_obs(group, row, expr, analysis, column_names)
+            return None if read is None else anndata.AnnData(obs=read[0])
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            parts = list(pool.map(read, records))
-        if not sum(part.n_obs for part in parts):
+            parts = [part for part in pool.map(read, records) if part is not None]
+        if not parts:
             return None
         # `anndata.concat` gives the frame the dtypes of the `get_anndata` result.
         result = cast("pd.DataFrame", anndata.concat(parts, join="inner").obs)
@@ -310,26 +322,36 @@ class Census:
         includes only the cells whose `is_primary_data` is true. A catalog without
         the `cell_counts` column raises ValueError.
         """
-        canonical = _catalog.canonicalize(obs_filter)
-        uncounted = sorted(set(canonical) - {"dataset_id", *_catalog.COUNTED})
+        expr = _mapping_filter(_catalog.canonicalize(obs_filter))
+        if primary_only:
+            primary = nw.col("is_primary_data")
+            expr = primary if expr is None else expr & primary
+        analysis = _plan(expr)
+        counted = {"dataset_id", "is_primary_data", *_catalog.COUNTED}
+        if analysis.columns is None:
+            raise ValueError("count_cells cannot name the columns of the filter")
+        uncounted = sorted(analysis.columns - counted)
         if uncounted:
             raise ValueError(f"the catalog counts no {uncounted}; use get_anndata")
         counts = self._cell_counts()
-        candidates = _catalog.exclude(self.catalog, organism, canonical)
-        rows = counts[
-            counts["dataset_version_id"].isin(candidates["dataset_version_id"])
-        ]
-        if primary_only:
-            rows = rows[rows["is_primary_data"].astype(bool)]
-        keep = np.ones(len(rows), dtype=bool)
-        for column, wanted in canonical.items():
-            if column == "dataset_id":
-                continue  # the catalog answered it
-            # Test each distinct value once; a null's code -1 indexes the last False.
-            codes, values = pd.factorize(rows[column])
-            by_value = [_hit(v, column, wanted) for v in values]
-            keep &= np.array(by_value + [False], dtype=bool)[codes]
-        return int(rows["n_cells"].to_numpy()[keep].sum())
+        scoped = self.catalog[self.catalog["organism"] == organism]
+        rows = counts[counts["dataset_version_id"].isin(scoped["dataset_version_id"])]
+        n_cells = rows["n_cells"].to_numpy()
+        if expr is None:
+            return int(n_cells.sum())
+        # Each entry is one group of cells that share the counted values, so the
+        # filter evaluates once for each entry. A null is a group of its own.
+        dataset_ids = dict(
+            zip(scoped["dataset_version_id"], scoped["dataset_id"], strict=True)
+        )
+        names = sorted(analysis.columns - {"dataset_id"})
+        entries = pa.Table.from_pandas(rows[names], preserve_index=False)
+        entries = entries.append_column(
+            "dataset_id",
+            pa.array(rows["dataset_version_id"].map(dataset_ids), type=pa.string()),
+        )
+        values, _ = filter_expr.evaluate(entries, expr, analysis)
+        return int(n_cells[values].sum())
 
     def _cell_counts(self) -> pd.DataFrame:
         """The cell count entries of all sources, from the catalog content."""
@@ -397,78 +419,151 @@ def _check_reference(rows: pd.DataFrame, pinned: str) -> None:
         )
 
 
-def _mask(obs: pd.DataFrame, obs_filter: CanonicalFilter) -> np.ndarray:
-    """The cells of one store that match `obs_filter`, by the same rule as the catalog."""
-    mask = np.ones(len(obs), dtype=bool)
+# Every cell, without a filter.
+_EVERY = Analysis(frozenset(), True, frozenset())
+
+
+def _plan(expr: nw.Expr | None) -> Analysis:
+    return _EVERY if expr is None else filter_expr.analyze(expr)
+
+
+# RE2 takes a backslash before a punctuation character as that character.
+_RE2_SPECIAL = re.compile(r"([\\.+*?()|\[\]{}^$])")
+
+
+def _mapping_filter(obs_filter: CanonicalFilter) -> nw.Expr | None:
+    """The expression of a mapping filter, or None for every cell.
+
+    A cell matches when each column holds one of its values. A multi-valued column
+    matches a member of the cell's value, with the space around each member stripped.
+    """
+    terms = []
     for column, wanted in obs_filter.items():
-        if column == "dataset_id":
-            continue  # the catalog answered it; the store holds the dataset whole
-        if column not in obs.columns:
-            return np.zeros(len(obs), dtype=bool)  # the catalog kept an unproven store
-        col = obs[column]
-        if isinstance(col.dtype, pd.CategoricalDtype):
-            # Apply the rule once for each category, then index by the codes. A
-            # null has code -1, which indexes the False at the end.
-            by_category = [_hit(c, column, wanted) for c in col.cat.categories]
-            hit = np.array(by_category + [False], dtype=bool)[col.cat.codes.to_numpy()]
+        values = sorted(wanted)
+        if column in MULTIVALUED:
+            sep = _RE2_SPECIAL.sub(r"\\\1", MULTIVALUE_SEP)
+            either = "|".join(_RE2_SPECIAL.sub(r"\\\1", v) for v in values)
+            pattern = rf"(?:^|{sep})\s*(?:{either})\s*(?:{sep}|$)"
+            terms.append(nw.col(column).cast(nw.String).str.contains(pattern))
         else:
-            hit = np.fromiter((_hit(v, column, wanted) for v in col), bool, len(col))
-        mask &= hit
-    return mask
+            terms.append(nw.col(column).is_in(values))
+    return functools.reduce(operator.and_, terms) if terms else None
 
 
-def _hit(value: Any, column: str, wanted: frozenset[str]) -> bool:
-    """True when one cell's value holds a wanted member. A null holds none."""
-    return not pd.isna(value) and bool(wanted & set(members(str(value), column)))
+def _n_obs(obs: zarr.Group) -> int:
+    """The number of cells of a store, from the metadata of the index of its `obs`."""
+    node = obs[str(obs.attrs["_index"])]
+    while isinstance(node, zarr.Group):  # an encoded array, such as nullable strings
+        node = node["values" if "values" in node else "codes"]
+    return int(node.shape[0])
 
 
-def _read_obs(
-    group: zarr.Group,
+def _listed(row: dict[str, Any]) -> dict[str, list[str]]:
+    """The catalog's sorted value set of each indexed column that the row records."""
+    return {
+        name: sorted(str(v) for v in row[name])
+        for name in _catalog.INDEXED
+        if not unrecorded(row.get(name))
+    }
+
+
+def _select(
+    obs: zarr.Group,
     row: dict[str, Any],
-    obs_filter: CanonicalFilter,
-    column_names: Sequence[str] | None = None,
-) -> tuple[pd.DataFrame, np.ndarray]:
-    """The `obs` of the selected cells of one store, and their row positions.
+    expr: nw.Expr | None,
+    analysis: Analysis,
+) -> tuple[np.ndarray, dict[str, obs_read.ColumnData]] | None:
+    """Round 1: the positions of the selected cells of one store, or None for none.
 
-    The index is the cell key, `<dataset_id>_<observation_joinid>`, and it has no
-    name. `column_names` names the columns of the frame. Without it, the frame has
-    every column of the store.
+    A row that the catalog proved whole keeps every cell and reads no column. For
+    the other rows, the SDK reads the filter's columns, or every column when the
+    plan cannot name them, and evaluates the filter. A filter column that the store
+    does not hold raises `ValueError`. The columns that it read go back with the
+    positions, so that round 2 does not read them again.
     """
     store_uri = str(row["store_uri"])
-    obs_group = group["obs"]
-    if not isinstance(obs_group, zarr.Group):
-        raise TypeError(f"{store_uri}: obs must be an encoded dataframe")
-    # To read obs faster, the SDK decodes the two per-cell string columns only
-    # where the result needs them. It does not read the index (the source cell
-    # names), because the result replaces the index with the cell key. It reads
-    # the cell key after the filter, for the kept cells only.
-    columns = cast("list[str]", obs_group.attrs["column-order"])
+    if expr is None or row["whole"]:
+        n = _n_obs(obs)
+        return (np.arange(n), {}) if n else None
+    held = cast("list[str]", obs.attrs["column-order"])
+    names = held if analysis.columns is None else sorted(analysis.columns)
+    missing = sorted(set(names) - set(held))
+    if missing:
+        raise ValueError(
+            f"{store_uri}: obs has no column {missing}, which the obs filter reads"
+        )
+    data = obs_read.read_columns(obs, names, _listed(row))
+    n = _n_obs(obs) if not data else len(next(iter(data.values())).arrow())
+    try:
+        values, _ = filter_expr.evaluate(obs_read.table(data, n), expr, analysis)
+    except Exception as error:
+        error.add_note(f"in the obs filter of {store_uri}")
+        raise
+    keep = np.flatnonzero(values)
+    return (keep, data) if keep.size else None
+
+
+def _obs_frame(
+    obs: zarr.Group,
+    row: dict[str, Any],
+    keep: np.ndarray,
+    data: dict[str, obs_read.ColumnData],
+    column_names: Sequence[str] | None,
+) -> pd.DataFrame:
+    """Round 2: the `obs` of the kept cells of one store.
+
+    `column_names` names the columns of the frame. Without it, the frame has every
+    column of the store. The SDK reads each column that round 1 did not read, a
+    categorical column as its codes. It reads `dataset_id` for its check, and the
+    cell key at the kept rows only. It does not read the index (the source cell
+    names), because the result replaces the index with the cell key.
+    """
+    store_uri = str(row["store_uri"])
+    columns = cast("list[str]", obs.attrs["column-order"])
     key = "observation_joinid"
     named = columns if column_names is None else list(dict.fromkeys(column_names))
     absent = sorted(set(named) - set(columns))
     if absent:
         raise ValueError(f"{store_uri}: obs has no column {absent}")
-    # The filter and the dataset check need their columns also when the frame
-    # leaves them out.
-    needed = {*named, *obs_filter, "dataset_id"} - {key}
-    obs = pd.DataFrame(
-        {
-            name: _read_obs_column(obs_group[name], row.get(name), name)
-            for name in columns
-            if name in needed
-        }
-    )
+    if "dataset_id" not in columns:
+        raise ValueError(f"{store_uri}: obs has no dataset_id column")
+    if key not in columns:
+        raise ValueError(f"{store_uri}: obs has no observation_joinid column")
+    names = [c for c in columns if c != key and (c in named or c == "dataset_id")]
+    unread = [c for c in names if c not in data]
+    data = {**data, **obs_read.read_columns(obs, unread, _listed(row))}
     dataset_id = str(row["dataset_id"])
-    _check_dataset_id(obs, dataset_id, store_uri)
-    keep = np.flatnonzero(_mask(obs, obs_filter))
-    obs = obs.iloc[keep].copy()
-    if key in columns:
-        obs[key] = _read_column_rows(obs_group[key], keep)
-    _check_cell_key(obs, store_uri)
+    _check_dataset_id(data["dataset_id"], dataset_id, store_uri)
+    frame = pd.DataFrame({c: data[c].take(keep) for c in names})
+    frame[key] = obs_read.take_rows(obs[key], keep)
+    _check_cell_key(frame, store_uri)
     # pandas gives the index the name of the key column. `write_h5ad` refuses an
     # index name that is also a column with other values, so the index has no name.
-    obs.index = pd.Index(dataset_id + "_" + obs[key].astype(str)).rename(None)
-    return obs[named], keep
+    frame.index = pd.Index(dataset_id + "_" + frame[key].astype(str)).rename(None)
+    return frame[named]
+
+
+def _read_obs(
+    group: zarr.Group,
+    row: dict[str, Any],
+    expr: nw.Expr | None,
+    analysis: Analysis,
+    column_names: Sequence[str] | None = None,
+) -> tuple[pd.DataFrame, np.ndarray] | None:
+    """The `obs` of the selected cells of one store, and their row positions.
+
+    Return None when the store selects no cell. Such a store reads no other `obs`
+    column and no `X`, so the checks of its `dataset_id` and its cell key do not
+    run. The index is the cell key, `<dataset_id>_<observation_joinid>`.
+    """
+    obs = group["obs"]
+    if not isinstance(obs, zarr.Group):
+        raise TypeError(f"{row['store_uri']}: obs must be an encoded dataframe")
+    selected = _select(obs, row, expr, analysis)
+    if selected is None:
+        return None
+    keep, data = selected
+    return _obs_frame(obs, row, keep, data, column_names), keep
 
 
 def _open_row_store(
@@ -487,19 +582,24 @@ def _open_row_store(
 
 def _read_store(
     row: dict[str, Any],
-    obs_filter: CanonicalFilter,
+    expr: nw.Expr | None,
+    analysis: Analysis,
     layers: Sequence[str] = (),
     bucket_clients: _catalog.Clients | None = None,
-) -> anndata.AnnData:
-    """The selected cells of one store. `X` holds the counts on the reference genes.
+) -> anndata.AnnData | None:
+    """The selected cells of one store, or None when it selects none.
 
-    `var` holds only the index, the `feature_id`s, which is all that `_check_var`
-    compares. `get_anndata` reads the var columns from one store. `layers` names
-    the layers to calculate from the counts. `bucket_clients` holds the obstore clients
-    of the query (`catalog.clients`).
+    `X` holds the counts on the reference genes. `var` holds only the index, the
+    `feature_id`s, which is all that `_check_var` compares. `get_anndata` reads the
+    var columns from one store. `layers` names the layers to calculate from the
+    counts. `bucket_clients` holds the obstore clients of the query
+    (`catalog.clients`).
     """
     group = _open_row_store(row, bucket_clients)
-    obs, keep = _read_obs(group, row, obs_filter)
+    read = _read_obs(group, row, expr, analysis)
+    if read is None:
+        return None
+    obs, keep = read
     var_group = group["var"]
     if not isinstance(var_group, zarr.Group):
         raise TypeError(f"{row['store_uri']}: var must be an encoded dataframe")
@@ -545,79 +645,25 @@ def _read_measured(
     return np.asarray(node[:])
 
 
-def _read_obs_column(node: zarr.Array[Any] | zarr.Group, listed: Any, name: str) -> Any:
-    """One `obs` column of a store. `listed` is the catalog row's entry for `name`.
-
-    This function is a faster form of `read_elem(node)` and returns the same column.
-    For a listed categorical column, the function reads only the codes and takes the
-    categories from the row. The writer stores the sorted values of the column as its
-    categories, and the catalog builder checks that order.
-
-    A column keeps `read_elem` when the store has a different number of categories
-    than the row lists. `dataset_id` keeps `read_elem`, because `_check_dataset_id`
-    compares the store with the row.
-    """
-    if (
-        name not in _catalog.INDEXED
-        or unrecorded(listed)
-        or not isinstance(node, zarr.Group)
-        or node.attrs.get("encoding-type") != "categorical"
-    ):
-        return read_elem(node)
-    codes, categories = node["codes"], node["categories"]
-    values = sorted(str(v) for v in listed)
-    if not (
-        isinstance(codes, zarr.Array)
-        and isinstance(categories, zarr.Array)
-        and categories.shape == (len(values),)
-    ):
-        return read_elem(node)
-    return pd.Categorical.from_codes(
-        cast("Any", np.asarray(codes[:])),
-        categories=pd.Index(values),
-        ordered=bool(node.attrs.get("ordered", False)),
-    )
-
-
-def _check_dataset_id(obs: pd.DataFrame, dataset_id: str, store_uri: str) -> None:
+def _check_dataset_id(
+    column: obs_read.ColumnData, dataset_id: str, store_uri: str
+) -> None:
     """The store's `dataset_id` column names the dataset of its catalog row."""
-    if "dataset_id" not in obs.columns:
-        raise ValueError(f"{store_uri}: obs has no dataset_id column")
-    # unique() works on the categorical codes, not on one string per cell.
-    found = {str(v) for v in obs["dataset_id"].unique()}
+    if isinstance(column, obs_read.Codes):
+        # One count for each category, so that no string is made for each cell.
+        codes = column.codes
+        used = np.bincount(codes[codes >= 0], minlength=len(column.categories))
+        found = {str(column.categories[int(i)]) for i in np.flatnonzero(used)}
+        if (codes < 0).any():
+            found.add("nan")
+    else:
+        n = len(column.values)
+        found = {str(v) for v in pd.Series(column.take(np.arange(n))).unique()}
     if found != {dataset_id}:
         raise ValueError(
             f"{store_uri}: obs dataset_id holds {sorted(found)}, and the catalog row "
             f"names {dataset_id}"
         )
-
-
-def _read_column_rows(node: zarr.Array[Any] | zarr.Group, rows: np.ndarray) -> Any:
-    """The values of one `obs` column at the row positions `rows`.
-
-    For a nullable string column, the SDK makes strings for these rows only. The
-    dtype is the one that `anndata` reads for the same column. The SDK builds the
-    pandas array through pyarrow, which is faster than the pandas conversion.
-    """
-    if node.attrs.get("encoding-type") != "nullable-string-array":
-        return pd.array(cast("Any", read_elem(node)))[rows]
-    if not isinstance(node, zarr.Group):
-        raise TypeError(f"{node.store_path} must be an encoded group")
-    na_value = np.nan if node.attrs.get("na-value", "NA") == "NaN" else pd.NA
-    dtype = pd.StringDtype(na_value=na_value)
-    if not rows.size:
-        return pd.array([], dtype=dtype)
-    values, mask = node["values"], node["mask"]
-    if not (isinstance(values, zarr.Array) and isinstance(mask, zarr.Array)):
-        raise TypeError(f"{node.store_path} must hold a values and a mask array")
-    strings = np.asarray(values.oindex[rows])
-    nulls = np.asarray(mask.oindex[rows])
-    try:
-        arrow = pa.array(strings, mask=nulls)
-    except pa.ArrowNotImplementedError:
-        # pyarrow before 26 does not read the NumPy string dtype.
-        arrow = pa.array(strings.astype(object), mask=nulls)
-    return pd.array(arrow, dtype=dtype)
 
 
 def _check_cell_key(obs: pd.DataFrame, store_uri: str) -> None:

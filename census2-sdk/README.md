@@ -241,7 +241,8 @@ values when a check fails:
 - one organism, given by the query
 - every row records a `gene_reference_version`, and it equals the version the SDK pins for the
   organism
-- every opened store has the same genes in `var`; the SDK checks this when it reads the stores
+- every store with a selected cell has the same genes in `var`; the SDK checks this when it reads
+  the stores
 - no spatial store together with a non-spatial store
 - a `dataset_id` in one source only, checked when the sources open
 
