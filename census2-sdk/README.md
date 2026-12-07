@@ -127,7 +127,7 @@ or it keeps every dataset without the catalog test. A filter column that a store
 raises `ValueError`.
 
 A multi-valued column, such as `disease`, holds its members joined by `" || "`. A filter on one
-member uses a string operation on the column:
+member uses a string operation on the column, or `has_any` of the typed columns below:
 
 ```python
 member = r"(?:^|\|\|)\s*flu\s*(?:\|\||$)"
@@ -150,6 +150,38 @@ The result holds:
   organism, and the count of stores opened
 
 When no cell matches, `get_anndata` returns None.
+
+### Typed columns (optional)
+
+`census2_sdk.typed_columns` gives a typed column for each `obs` column of the schema. Each operator
+builds the same plain Narwhals expression that you can write with `nw.col`, so the two forms mix
+freely, and the SDK treats them the same.
+
+```python
+from census2_sdk.typed_columns import obs
+
+flu = obs.disease.has_any(["flu"])
+adata = census.get_anndata(
+    "homo_sapiens", (obs.tissue == "lung") & flu & obs.nnz.between(500, 5000)
+)
+```
+
+The types let mypy and an editor check a filter before it runs:
+
+- A column that the schema does not name is an attribute error.
+- A categorical column takes `==`, `!=`, `isin`, and the string operations of `.str`. A numeric
+  column takes comparisons with a number and `between`. A boolean column, such as
+  `is_primary_data`, is a plain `nw.col`.
+- A multi-valued column, such as `disease`, takes `has_any` and `has_all`, which find a member of
+  the joined value. `==`, `!=`, and `isin` on it raise `TypeError`, and mypy reports them with the
+  error code `deprecated`.
+
+`obs["name"]` gives `nw.col("name")` for a column that the schema does not name, and `.expr` gives
+the `nw.col` of a typed column for the rest of the Narwhals API. mypy does not report `==` of a
+column with a value of the wrong type, such as `obs.tissue == 3`, because it accepts the reflected
+`int.__eq__`.
+
+The core of the SDK does not import this module, and tests check that rule.
 
 ### Select genes and `obs` columns
 

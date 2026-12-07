@@ -28,6 +28,7 @@ from scipy import sparse
 
 import census2_sdk
 from census2_sdk.gene_reference import ORGANISMS
+from census2_sdk.typed_columns import MultiValueColumn
 from harness.canonical import (
     Arrays,
     canonicalize_anndata,
@@ -85,18 +86,6 @@ def clauses(value_filter: str) -> list[str]:
     return [p.strip() for p in parts]
 
 
-def _member(column: str, term: str) -> nw.Expr:
-    """The cells whose multi-valued `column` holds `term` as a member.
-
-    The members of a value are joined by `schema.MULTIVALUE_SEP`, with any space
-    around each member. The pinned terms are ontology term identifiers, which hold
-    no regular expression character.
-    """
-    sep = re.escape(census2_sdk.schema.MULTIVALUE_SEP.strip())
-    pattern = rf"(?:^|{sep})\s*{term}\s*(?:{sep}|$)"
-    return nw.col(column).cast(nw.String).str.contains(pattern)
-
-
 def translate(value_filter: str, pins: dict[str, Any]) -> nw.Expr:
     """The expression of a conjunction of equality and membership clauses.
 
@@ -111,7 +100,7 @@ def translate(value_filter: str, pins: dict[str, Any]) -> nw.Expr:
         if column in census2_sdk.schema.MULTIVALUED:
             if values != pins.get(f"{column}_matches"):
                 raise Unsupported(f"no bare term is pinned for {column} = {values}")
-            terms.append(_member(column, pins[column]))
+            terms.append(MultiValueColumn(column).has_any([pins[column]]))
         else:
             terms.append(nw.col(column).is_in(values))
     return functools.reduce(operator.and_, terms)

@@ -57,6 +57,8 @@ pythonpath = ["tools"]
 # Strict, because this package is a published API and its types are part of the
 # contract. Run mypy from this directory; see the root AGENTS.md.
 strict = true
+# The typed columns mark a refused operator as deprecated, so mypy reports its use.
+enable_error_code = ["deprecated"]
 # tools/build_catalog.py, tools/build_release.py, and the harness modules that the
 # tests import are checked as well. The Census 1 comparison script and the oracle
 # runner are not: cellxgene-census ships no type information.

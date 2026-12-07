@@ -103,10 +103,20 @@ and a var filter selects the columns of `X` after the row read.
 
 ## The filter
 
-The core of the SDK is untyped and complete. `get_anndata`, `get_obs`, and `count_cells` take any
-boolean `narwhals.Expr`, or None. Each capability works for an expression that a user writes by
-hand with `nw.col`, so the core has no query class and no expression helpers. Its tests build
-their filters from `nw.col` only.
+The filter has two layers over one schema (`census2_sdk.schema`):
+
+- **The core is untyped and complete.** `get_anndata`, `get_obs`, and `count_cells` take any
+  boolean `narwhals.Expr`, or None, and `get_anndata` and `get_var` take a var filter of the same
+  kind. Each capability works for an expression that a user writes by hand with `nw.col`, so the
+  core has no query class and no expression helpers. Its tests (`tests/test_filter.py`) build
+  their filters from `nw.col` only.
+- **The typed layer is optional.** `census2_sdk.typed_columns` builds plain `nw.Expr` values from
+  typed columns. The core does not import it, and a typed operator returns exactly `nw.Expr`.
+  `tests/test_typed_columns.py` checks both rules, and checks each typed filter against its
+  hand-written form.
+
+Add a capability to the core first, for any expression. A typed column can then add a
+convenience for it, but never a capability that a hand-written expression lacks.
 
 `census2_sdk.filter_expr` plans and evaluates a filter. The plan reads the private nodes of a
 Narwhals expression (`narwhals._expression_parsing`). This module is the only one that imports
