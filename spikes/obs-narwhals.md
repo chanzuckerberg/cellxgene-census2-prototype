@@ -171,6 +171,10 @@ the RE2 pattern of the multi-valued columns.
   from the same filter on the concatenation of the stores. The core does not yet refuse such a
   filter.
 - A regular expression or a list column for the multi-valued `disease` columns.
+- Evaluation for each row. On `obs`-only queries, this branch is up to 0.2 s slower than `main`,
+  which tests each category once (section 7). For a filter on one categorical column, the SDK
+  could evaluate the filter on the categories and take the result by code, with no rewrite of
+  the expression. A filter on several columns would need the distinct combinations of codes.
 - The scverse accessors as a later base for the typed layer.
 - A serialized form of a filter, for a client in R.
 - A filter on the values of `X`, as annsel's `x=`. It waits for the discussion of a CSC copy of
@@ -182,15 +186,112 @@ the RE2 pattern of the multi-valued columns.
 
 ## 7. Measures
 
-The measures are not yet recorded. The tools are in `census2-sdk/tools/bench`:
+**Setting.**
+
+- One m6in.4xlarge in us-west-2.
+- The 103 datasets of #48, from stores in the current format, with 13,316,710 cells. `main`'s
+  catalog builder and this branch's give equal catalogs, so one catalog serves every arm.
+- Each figure is the median of 3 runs, with 8 workers and a new process for each run. The arms are
+  interleaved, and their order rotates in each repeat.
+- Python 3.13, pyarrow 26.0.1, Narwhals 2.30.0, anndata 0.13.5, and zarr 3.4.2.
+
+**The arms.**
+
+- `main`, with the mapping filter.
+- This branch, with the Narwhals filter.
+- #48, with its mapping form. It reads the current stores unchanged.
+- This branch with the plan off: the unknown plan, so no catalog test, and every `obs` column is
+  read.
+
+**Correctness.** The SHA-256 of the sorted cell keys agrees:
+
+- across `main`, this branch, and #48, in every repeat of every mapping query (51 groups)
+- between plan on and plan off, in every repeat of every compound query (18 groups)
+
+None of the 189 runs failed.
+
+**Table 1. Queries that a mapping can express** (seconds). The catalog keeps the same stores on
+every arm. `get_obs` reads no `X`. The requests are those of `main` and of this branch.
+
+| Query | Call | Cells | Stores | `main` | This branch | #48 | Requests |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Catalog false positive: mesenteric lymph node × megakaryocyte | `get_anndata` | 0 | 4 | 2.00 | 0.31 | 0.25 | 211 → 28 |
+| Catalog false positive: 10x 3' v3 × mesenteric lymph node | `get_anndata` | 0 | 6 | 1.83 | 0.31 | 0.30 | 244 → 36 |
+| Catalog false positive: liver × mesothelial cell | `get_anndata` | 111 | 4 | 4.00 | 3.65 | 3.54 | 1,091 → 1,023 |
+| COVID-19 neutrophils (`has_any`) | `get_anndata` | 1,258 | 6 | 2.77 | 2.42 | 2.41 | 1,027 → 1,027 |
+| One dataset | `get_obs` | 3,799 | 1 | 0.19 | 0.20 | 0.19 | 8 → 8 |
+| `tissue_general` pancreas | `get_obs` | 12,815 | 3 | 0.31 | 0.33 | 0.33 | 27 → 26 |
+| Neutrophils | `get_obs` | 35,795 | 14 | 0.98 | 1.05 | 1.01 | 136 → 136 |
+| 10x 3' v1 | `get_obs` | 85,549 | 6 | 0.66 | 0.73 | 0.70 | 59 → 59 |
+| Crohn disease (`has_any`) | `get_obs` | 171,271 | 5 | 0.68 | 0.88 | 0.83 | 46 → 46 |
+| Lung macrophages (`isin` × `isin`) | `get_obs` | 311,063 | 5 | 0.98 | 1.16 | 1.15 | 55 → 55 |
+| Macrophages | `get_obs` | 322,590 | 24 | 1.88 | 1.96 | 1.97 | 222 → 222 |
+| Liver | `get_obs` | 397,528 | 12 | 1.26 | 1.29 | 1.38 | 118 → 116 |
+| CD4 T cells | `get_obs` | 443,561 | 12 | 1.51 | 1.54 | 1.61 | 112 → 112 |
+| Liver | `get_anndata` | 397,528 | 12 | 15.35 | 14.97 | 14.92 | 2,873 → 2,873 |
+| CD4 T cells | `get_anndata` | 443,561 | 12 | 28.73 | 28.65 | 28.42 | 2,676 → 2,676 |
+
+- **Few cells: the early stop gains most.** A store that keeps no cell reads only the codes of the
+  filter columns. On the first false positive, this branch makes 28 requests and `main` 211, and it
+  uses 0.30 s of CPU against 1.12 s.
+- **Many cells: `X` decides.** The two large `get_anndata` queries are within 3% on all arms.
+- **`obs` only: this branch is 0.03–0.20 s slower than `main` on medium queries,** with the same
+  requests. #48 is as slow. A profile puts the difference in the evaluation of the filter for each
+  row: `is_in` and `str.contains` over 2.0–2.2 million candidate rows. `main`'s mask tests each
+  category once and looks the result up by code, which costs almost nothing. Narwhals itself adds
+  about 0.3 ms for each store (see below).
+
+**Table 2. Queries that a mapping cannot express** (this branch, plan on → plan off).
+
+| Query | Call | Cells | Stores opened | Seconds | Requests |
+|---|---|---:|---:|---:|---:|
+| Neutrophils `\|` pancreas (two columns) | `get_anndata` | 48,610 | 17 → 103 | 10.78 → 17.18 | 4,473 → 7,767 |
+| `~sex.isin([...]) & ~is_primary_data` | `get_anndata` | 65,509 | 7 → 103 | 3.68 → 11.44 | 1,126 → 4,862 |
+| Lung by `tissue` `\|` `tissue_general`, `&` not macrophages | `get_obs` | 1,885,447 | 17 → 103 | 4.50 → 11.71 | 178 → 3,985 |
+| `nnz.between(2000, 3000)` `&` blood | `get_obs` | 655,430 | 15 → 103 | 2.22 → 9.15 | 174 → 3,982 |
+| `tissue.str.starts_with("upper lobe")` `&` primary | `get_obs` | 0 | 0 → 103 | 0.01 → 7.79 | 0 → 3,947 |
+| `nnz.between(8000, 8100)` only | `get_anndata` | 17,003 | 103 → 103 | 38.59 → 38.90 | 19,359 → 21,313 |
+
+- The plan opens 7–17 of the 103 stores for a filter with labels, and it reads only the filter
+  columns of each store. The time falls by a factor of 1.6 to 4.
+- The `starts_with` filter keeps no store on these 103 datasets. Its one "upper lobe" dataset has no
+  primary cell. On the 1,086 human rows of the full catalog, it keeps 6 stores, 3 of them whole.
+- The catalog holds no numeric value, so a filter on `nnz` alone opens every store.
+
+**Narwhals against direct pyarrow**, on the filter tables of the 5 median-size stores (31,468–39,766
+cells), median of 50 runs:
+
+| Filter | Narwhals ms | pyarrow ms |
+|---|---:|---:|
+| `==` | 0.58 | 0.31 |
+| `isin` | 0.73 | 0.47 |
+| numeric comparison | 0.67 | 0.35 |
+| negation | 0.85 | 0.52 |
+| `has_any` | 2.60 | 2.32 |
+
+Narwhals adds about 0.3 ms for each call, which is about 7 ms over the 24 stores of the macrophage
+query.
+
+**The catalog test**, median over the 29 named queries, of 5 runs each:
+
+| Catalog rows | Median ms | Range ms |
+|---|---:|---:|
+| 103 | 5.5 | 2.9–16.5 |
+| 1,086 (the human rows of the full catalog) | 36 | 17.8–91.5 |
+| 2,060 (the 103, 20 times) | 67 | 32.8–284 |
+
+**The tools** are in `census2-sdk/tools/bench`:
 
 - `filters.py` holds the named queries of #48, as Narwhals expressions, and a mapping form for
-  `main` where a mapping can express the query. The tag `compound` marks the queries that a
-  mapping cannot express.
-- `python -m bench.run <catalog> --shape query --query <name> [--plan off]` runs one named query
-  in a new process. `--plan off` replaces the plan with the unknown plan: the SDK skips the catalog
-  test and reads every `obs` column. The record holds a SHA-256 of the sorted cell keys, so that two
-  arms can show the same cells.
+  `main` where a mapping can express the query. The tag `compound` marks the queries that a mapping
+  cannot express.
+- `python -m bench.run <catalog> --shape query --query <name>` runs one named query in a new
+  process. `--api mapping` gives the mapping to an SDK that takes one, such as `main`'s. `--mode`
+  chooses `get_anndata` or `get_obs`. `--plan off` replaces the plan with the unknown plan. The
+  record holds the CPU time and a SHA-256 of the sorted cell keys, so that two arms can show the
+  same cells.
 - `python -m bench.micro evaluate` times Narwhals against a direct pyarrow form of the same filter
   on the same filter tables. `python -m bench.micro catalog-test <catalog>` times the catalog test
   of each named query.
+
+The records are kept in the spike's scratch storage, outside the repository.
