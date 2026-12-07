@@ -203,6 +203,9 @@ Source: TypeAlias = Any
 # Configuration is open: its schema is not decided, so the values stay Any.
 Config: TypeAlias = dict[str, Any]
 
+# The type of each `obs` column, as `OBS_COLUMNS` lists it.
+_OBS_TYPES = dict(OBS_COLUMNS)
+
 
 class Result(TypedDict):
     """What `build` and `create` report about one dataset.
@@ -612,10 +615,12 @@ def add_tissue_general(
     labels = {term: label for term, (_, label) in mapping.items()}
     general_ids = {term: general for term, (general, _) in mapping.items()}
     obs["tissue_general"] = _project_obs_column(
-        terms.map(labels), "tissue_general", ColType.CATEGORY
+        terms.map(labels), "tissue_general", _OBS_TYPES["tissue_general"]
     )
     obs["tissue_general_ontology_term_id"] = _project_obs_column(
-        terms.map(general_ids), "tissue_general_ontology_term_id", ColType.CATEGORY
+        terms.map(general_ids),
+        "tissue_general_ontology_term_id",
+        _OBS_TYPES["tissue_general_ontology_term_id"],
     )
     return adata
 
@@ -738,8 +743,10 @@ def add_obs_stats(
         stats = _row_stats(x)
     obs = cast("pd.DataFrame", adata.obs)
     for i, name in enumerate(_ROW_STATS):
-        obs[name] = stats[:, i].astype(np.int64 if name == "nnz" else np.float64)
-    obs["n_measured_vars"] = np.full(len(obs), int(kept.sum()), dtype=np.int64)
+        obs[name] = stats[:, i].astype(_OBS_TYPES[name].value)
+    obs["n_measured_vars"] = np.full(
+        len(obs), int(kept.sum()), dtype=_OBS_TYPES["n_measured_vars"].value
+    )
     return adata
 
 
