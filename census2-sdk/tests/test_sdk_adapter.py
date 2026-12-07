@@ -476,6 +476,35 @@ def test_run_one_compares_a_get_obs_result(
     assert [f["kind"] for f in record["findings"]] == ["row-set"] * dropped
 
 
+def test_answer_gives_the_genes_of_a_var_filter_to_the_sdk(
+    stores: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK selects the genes, and the answer equals the restricted whole answer."""
+    census = census2_sdk.open_census([stores / "catalog.parquet"])
+    get_anndata = census.get_anndata
+    seen: list[list[str] | None] = []
+
+    def spy(*args: Any, **kwargs: Any) -> ad.AnnData:  # any call
+        seen.append(kwargs.get("var_ids"))
+        return get_anndata(*args, **kwargs)
+
+    monkeypatch.setattr(census, "get_anndata", spy)
+    lung = replace(QUERY, obs_filter="tissue == 'lung'", layers=("raw", "normalized"))
+    whole, _ = answer(lung, census, LUNG, PINS)
+    # The reference does not hold the last gene, so the answer leaves it out.
+    ids = [REFERENCE_IDS[8], REFERENCE_IDS[6], "ENSG_NONE"]
+    arrays, notes = answer(
+        replace(lung, var_filter=f"feature_id in {ids}"), census, LUNG, PINS
+    )
+    assert notes == [] and seen == [None, [REFERENCE_IDS[6], REFERENCE_IDS[8]]]
+    want = restrict_genes(whole, set(ids))
+    assert arrays.keys() == want.keys() and list(arrays["X.raw.shape"])[1] == 2
+    for name, array in want.items():
+        assert np.array_equal(arrays[name], array), name
+    answer(replace(lung, var_filter="feature_name == 'GENE3'"), census, LUNG, PINS)
+    assert seen[-1] == [REFERENCE_IDS[3]]
+
+
 VAR_QUERY = replace(
     QUERY,
     key="var_all_genes",
@@ -486,7 +515,7 @@ VAR_QUERY = replace(
 
 
 def test_answer_reads_var_through_get_var(stores: pathlib.Path) -> None:
-    """The clamp does not apply. A var filter selects genes after the read."""
+    """The clamp does not apply. The adapter selects the genes of a var filter."""
     census = census2_sdk.open_census([stores / "catalog.parquet"])
     reference = reference_var(REFERENCE_IDS)
     arrays, notes = answer(VAR_QUERY, census, LUNG[:1], PINS)
