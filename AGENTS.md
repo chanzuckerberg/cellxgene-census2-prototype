@@ -50,7 +50,7 @@ glue around `argparse` and `subprocess`, read top to bottom, and imported by not
 them would cost more than it catches.
 
 ```bash
-cd census2-dataset-writer && pip install -e '.[dev]' && mypy
+cd census2-dataset-writer && pip install -e ../census2-sdk -e '.[dev]' && mypy
 ```
 
 The settings live in the package's own `pyproject.toml` rather than in a repository-wide file, so
@@ -62,8 +62,8 @@ cannot run isolated the way `pipx run ruff` does.
 with `prek install` or `pre-commit install`. The ruff hooks run `pipx run ruff check --fix .` and
 `pipx run ruff format .` on each commit, with the same unpinned release as CI. The mypy hooks run
 from a package directory when a commit adds or changes a file of that package. They need the
-environment of the package. The SDK hook also runs for a change in `census2-dataset-writer`. A
-commit that only deletes files starts no mypy hook, and CI checks that commit.
+environment of the package. Each hook also runs for a change in the other package, because the
+SDK tools import the writer and the writer imports the SDK's `obs` schema. A commit that only deletes files starts no mypy hook, and CI checks that commit.
 
 ## Documentation policy
 

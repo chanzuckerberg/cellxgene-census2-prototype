@@ -4,8 +4,8 @@ Query Census 2 stores through a catalog and return one AnnData.
 
 The SDK runs one query end to end over the stores that `census2-dataset-writer` writes. The
 catalog excludes the datasets that cannot match. The SDK opens the remaining stores, reads the
-selected cells, and concatenates them by gene position. The result is one AnnData. The filter
-grammar, the per-chunk index, and private sources are later work.
+selected cells, and concatenates them by gene position. The result is one AnnData. The SDK does
+not yet have the per-chunk index or private sources.
 
 ## Install
 
@@ -101,14 +101,38 @@ inventory.
 
 ```python
 import census2_sdk
+import narwhals as nw
 
 census = census2_sdk.open_census(sources=["catalog.parquet"])
-adata = census.get_anndata("homo_sapiens", obs_filter={"tissue": "lung"})
+lung = nw.col("tissue") == "lung"
+adata = census.get_anndata("homo_sapiens", lung & (nw.col("nnz") >= 500))
 ```
 
-`obs_filter` maps a column to one value or to a list of values. The SDK selects a cell when every
-column holds one of its values. The columns are the 18 indexed columns and `dataset_id`. The
-`disease` columns are multi-valued, and a value matches when it is one of the members.
+`obs_filter` is any boolean [Narwhals](https://narwhals-dev.github.io/narwhals/) expression on the
+`obs` columns, or None for every cell. `census2_sdk.schema` names the columns. The SDK selects a
+cell where the expression is true. As in SQL, a comparison with a null gives null, and a cell whose
+result is null stays out. Thus `nw.col("tissue") != "lung"` selects no cell whose tissue is null.
+
+The SDK plans the filter before it opens a store:
+
+- The catalog test evaluates the filter on the value sets of each catalog row. It excludes a
+  dataset where no cell can match, and it proves a dataset whole where every cell matches. It also
+  prunes `|` and `~`.
+- From each remaining store, the SDK reads only the filter columns first, a categorical column as
+  its codes. A store with no selected cell stops there. A whole store reads no filter column.
+
+The plan reads the nodes of the expression. A filter that the plan cannot fully read, such as one
+with `nw.all()` or `is_null`, gives the same result more slowly: the SDK reads every `obs` column,
+or it keeps every dataset without the catalog test. A filter column that a store does not hold
+raises `ValueError`.
+
+A multi-valued column, such as `disease`, holds its members joined by `" || "`. A filter on one
+member uses a string operation on the column, or `has_any` of the typed columns below:
+
+```python
+member = r"(?:^|\|\|)\s*flu\s*(?:\|\||$)"
+flu = nw.col("disease").cast(nw.String).str.contains(member)
+```
 
 The result holds:
 
@@ -116,23 +140,77 @@ The result holds:
 - `layers["normalized"]`, with `layers=["normalized"]`: the Census 1 normalized values, which the
   SDK calculates from the counts on read. The SDK does not round them to 15 mantissa bits as
   Census 1 does, so they differ from Census 1 by less than 2^-15 relative.
-- `var`, the pinned gene reference for the organism (GENCODE v48 for human, 78,894 rows)
+- `var`, the pinned gene reference for the organism (GENCODE v48 for human, 78,894 rows), or
+  the genes that `var_filter` selects
 - `obs`, the columns that all selected stores hold, which include `dataset_id` and
-  `observation_joinid`
+  `observation_joinid`, or the columns that `column_names` names
 - `obs_names`, `<dataset_id>_<observation_joinid>`. The index has no name, so `write_h5ad` and
   `write_zarr` accept the result.
 - `uns["census2"]`, the sources, the releases among them, the count of catalog rows for the
-  organism, and the count of stores opened
+  organism, the count of stores opened, and the count of stores that the catalog proved whole
 
 When no cell matches, `get_anndata` returns None.
+
+### Typed columns (optional)
+
+`census2_sdk.typed_columns` gives a typed column for each `obs` column of the schema. Each operator
+builds the same plain Narwhals expression that you can write with `nw.col`, so the two forms mix
+freely, and the SDK treats them the same.
+
+```python
+from census2_sdk.typed_columns import obs
+
+flu = obs.disease.has_any(["flu"])
+adata = census.get_anndata(
+    "homo_sapiens", (obs.tissue == "lung") & flu & obs.nnz.between(500, 5000)
+)
+```
+
+The types let mypy and an editor check a filter before it runs:
+
+- A column that the schema does not name is an attribute error.
+- A categorical column takes `==`, `!=`, `isin`, and the string operations of `.str`. A numeric
+  column takes comparisons with a number and `between`. A boolean column, such as
+  `is_primary_data`, is a plain `nw.col`.
+- A multi-valued column, such as `disease`, takes `has_any` and `has_all`, which find a member of
+  the joined value. `==`, `!=`, and `isin` on it raise `TypeError`, and mypy reports them with the
+  error code `deprecated`.
+
+`obs["name"]` gives `nw.col("name")` for a column that the schema does not name, and `.expr` gives
+the `nw.col` of a typed column for the rest of the Narwhals API. mypy does not report `==` of a
+column with a value of the wrong type, such as `obs.tissue == 3`, because it accepts the reflected
+`int.__eq__`.
+
+The core of the SDK does not import this module, and tests check that rule.
+
+### Select genes and `obs` columns
+
+```python
+genes = nw.col("feature_name").is_in(["CD4", "CD8A"])
+adata = census.get_anndata(
+    "homo_sapiens", lung, var_filter=genes, column_names=["cell_type", "donor_id"]
+)
+```
+
+`var_filter` is a boolean Narwhals expression on the `var` columns, or None for every gene. The
+SDK evaluates it once for each query, on the `var` of the first store that the catalog keeps, so
+the stores give the same genes. A filter can read the index of `var` (the `feature_id`s) as the
+column `_index`. A filter column that `var` does not hold raises `ValueError` before the SDK reads
+a store.
+
+The SDK reads the whole rows of `X` and calculates the normalized layer from all the genes of each
+cell. It then keeps the columns of the selected genes. Thus a var filter does not yet make the read
+of `X` smaller, and it makes the result smaller.
+
+`column_names` names the `obs` columns of the result, as in `get_obs`. From each store, the SDK
+reads only these columns, the filter columns, `dataset_id`, and `observation_joinid`, and also
+`assay_ontology_term_id` for the normalized layer.
 
 ## Read `obs` only
 
 ```python
-obs = census.get_obs("homo_sapiens", {"tissue": "lung"})
-obs = census.get_obs(
-    "homo_sapiens", {"tissue": "lung"}, column_names=["sex", "donor_id"]
-)
+obs = census.get_obs("homo_sapiens", lung)
+obs = census.get_obs("homo_sapiens", lung, column_names=["sex", "donor_id"])
 ```
 
 `get_obs` returns the `obs` of the selected cells as a DataFrame and reads no `X`. The frame equals
@@ -147,11 +225,13 @@ named column raises `ValueError`.
 
 ```python
 var = census.get_var("homo_sapiens")
+var = census.get_var("homo_sapiens", nw.col("feature_name").is_in(["CD4", "CD8A"]))
 ```
 
 `get_var` returns the `var` of an organism, which is the pinned gene reference as the stores hold
 it. The frame is the `var` of a `get_anndata` result, and the SDK reads it from one store. Every
-catalog row of the organism must record the gene reference version that the SDK pins.
+catalog row of the organism must record the gene reference version that the SDK pins. A
+`var_filter` selects genes, as in `get_anndata`.
 
 ## Presence matrix
 
@@ -213,16 +293,20 @@ query that reads it, and the error names the store, the dataset, and the source.
 ## Count
 
 ```python
-n = census.count_cells("homo_sapiens", {"cell_type": "neutrophil"})
-n = census.count_cells("homo_sapiens", {"tissue": "blood"}, primary_only=True)
+n = census.count_cells("homo_sapiens", nw.col("cell_type") == "neutrophil")
+n = census.count_cells(
+    "homo_sapiens", (nw.col("tissue") == "blood") & nw.col("is_primary_data")
+)
 ```
 
-`count_cells` sums the cell counts in the catalog rows and opens no store. A cell matches by the
-rule of `get_anndata`, and the catalog excludes the same datasets. Thus, without `primary_only`, the
-count equals the `n_obs` of the result of `get_anndata` when there is one. A count joins no
-matrices, so it does not apply the checks before concatenation. The filter takes the counted columns
-and `dataset_id`, and a filter on another indexed column raises `ValueError`. With `primary_only`,
-the count includes only the cells whose `is_primary_data` is true.
+`count_cells` counts the selected cells from the catalog and opens no store. Each catalog row holds
+the cell counts of its store, one for each combination of the counted columns. The SDK evaluates
+the filter on these combinations and sums the counts that it selects. A cell matches by the rule of
+`get_anndata`, so the count equals the `n_obs` of the result of `get_anndata` when there is one.
+A store that holds a null in an indexed column breaks the store format, and the two can differ for
+it (see `AGENTS.md`, "The catalog test"). A count joins no matrices, so it does not apply the checks before concatenation. The filter takes the
+columns of `catalog.COUNTED`, `dataset_id`, and `is_primary_data`. A filter on another column, or
+one whose columns the plan cannot name, raises `ValueError`.
 
 On the 1,258 stores, the call counts 374,463 human neutrophils, and Census 1 gives the same count.
 On a laptop, `open_census` and the first count take about 40 ms together, and a later count takes
@@ -241,7 +325,8 @@ values when a check fails:
 - one organism, given by the query
 - every row records a `gene_reference_version`, and it equals the version the SDK pins for the
   organism
-- every opened store has the same genes in `var`; the SDK checks this when it reads the stores
+- every store with a selected cell has the same genes in `var`; the SDK checks this when it reads
+  the stores
 - no spatial store together with a non-spatial store
 - a `dataset_id` in one source only, checked when the sources open
 
@@ -278,8 +363,9 @@ mypy
 
 The catalog builder in `tools/` imports `census2-dataset-writer` for the summary record: its type,
 its location in the store, and the check of its fields. The release builder imports it for the name
-of the `measured` column and the name of the per-gene nnz file. Thus the tests and mypy need the
-writer installed. The SDK package itself does not depend on it.
+of the per-gene nnz file. Thus the tests and mypy need the writer installed. The SDK package itself
+does not depend on it. The writer depends on the SDK, which defines the `obs` schema
+(`census2_sdk.schema`).
 
 Run both from this directory. `pytest` and `mypy` read their settings from `pyproject.toml` here. The tests write
 small stores to a temporary directory and need no network and no credentials. Lint and format with `pipx run ruff check --fix .` and `pipx run ruff format .` from the

@@ -1,20 +1,25 @@
 """Tests for the store-count benchmark tools. No network, no AWS."""
 
 import asyncio
+import json
 import os
 import threading
 from pathlib import Path
 from typing import Any
 
 import anndata
+import narwhals as nw
 import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
 import zarr.storage
-from bench import catalogs, matrix, run
+from bench import catalogs, filters, matrix, micro, run
 from zarr.abc.store import RangeByteRequest
 from zarr.core.buffer import default_buffer_prototype
+
+from census2_sdk import filter_expr, schema
+from census2_sdk.typed_columns import obs
 
 
 def source_catalog() -> pd.DataFrame:
@@ -104,7 +109,7 @@ def stores(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return root
 
 
-@pytest.mark.parametrize("shape", run.SHAPES)
+@pytest.mark.parametrize("shape", [s for s in run.SHAPES if s != "query"])
 @pytest.mark.parametrize("workers", [1, 2])
 def test_every_shape_runs_and_counts(stores: Path, shape: str, workers: int) -> None:
     run.COUNTER.requests = run.COUNTER.nbytes = 0
@@ -115,6 +120,84 @@ def test_every_shape_runs_and_counts(stores: Path, shape: str, workers: int) -> 
     assert (record["stores_opened"], record["cells"]) == expected
     assert record["requests"] > 0
     assert record["mb_payload"] > 0
+    assert record["cpu_seconds"] >= 0
+
+
+@pytest.mark.parametrize("mode", ["anndata", "keys"])
+@pytest.mark.parametrize("plan", [True, False])
+def test_a_named_query_gives_the_same_cells_with_the_plan_off(
+    stores: Path, monkeypatch: pytest.MonkeyPatch, mode: str, plan: bool
+) -> None:
+    """The plan changes which stores the catalog proves whole, and not the cells."""
+    query = filters.Query(
+        "t_cells",
+        lambda o: (o.cell_type == "T cell") | (o.cell_type == "B cell"),
+        mode=mode,
+    )
+    monkeypatch.setitem(filters.QUERIES, "t_cells", query)
+    run.COUNTER.requests = run.COUNTER.nbytes = 0
+    run.COUNTER.stores.clear()
+    record = run.run(str(stores / "catalog.parquet"), "query", 1, None, "t_cells", plan)
+    assert record["status"] == "ok" and record["plan"] == ("on" if plan else "off")
+    keys = [f"ds-{k}_j{i}" for k, n in enumerate((30, 20)) for i in range(n)]
+    assert (record["stores_opened"], record["cells"]) == (2, 50)
+    assert record["keys_sha256"] == run.keys_digest(keys)
+    assert record["stores_whole"] == (2 if plan else 0)
+    assert filter_expr.analyze is not run.unknown_plan  # restored after the run
+
+
+def test_the_mode_option_replaces_the_mode_of_the_query(
+    stores: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    query = filters.Query("t_cells", lambda o: o.cell_type == "T cell")
+    monkeypatch.setitem(filters.QUERIES, "t_cells", query)
+    catalog = str(stores / "catalog.parquet")
+    records = [
+        run.run(catalog, "query", 1, None, "t_cells", mode=mode)
+        for mode in (None, "keys")
+    ]
+    assert [r["mode"] for r in records] == ["anndata", "keys"]
+    assert records[0]["keys_sha256"] == records[1]["keys_sha256"]
+
+
+def test_the_mapping_api_needs_a_mapping_and_the_plan(
+    stores: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog = str(stores / "catalog.parquet")
+    query = filters.Query("t_cells", lambda o: o.cell_type == "T cell")
+    monkeypatch.setitem(filters.QUERIES, "t_cells", query)
+    with pytest.raises(ValueError, match="needs a mapping"):
+        run.run(catalog, "query", 1, None, "t_cells", api="mapping")
+    with pytest.raises(ValueError, match="needs a mapping"):
+        run.run(catalog, "query", 1, None, "liver", plan=False, api="mapping")
+
+
+def test_every_named_query_builds_a_plain_expression() -> None:
+    """The plan names the columns of each query, and each is null-safe."""
+    for query in filters.QUERIES.values():
+        expr = query.build(obs)
+        if expr is None:
+            continue
+        assert type(expr) is nw.Expr, query.name
+        analysis = filter_expr.analyze(expr)
+        assert analysis.columns is not None and analysis.null_safe, query.name
+        assert analysis.columns <= set(schema.OBS_COLUMNS), query.name
+        if query.mapping is not None:
+            assert analysis.columns == set(query.mapping), query.name
+
+
+def test_the_micro_measures_run(
+    stores: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    micro.evaluate([("synthetic", micro.synthetic_table(1000))], 1)
+    catalog = str(stores / "catalog.parquet")
+    row = {str(k): v for k, v in pd.read_parquet(catalog).iloc[0].items()}
+    assert micro.store_table(row, ["cell_type", "nnz"]).column_names == ["cell_type"]
+    micro.catalog_test(catalog, 1)
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    measures = [r["measure"] for r in records]
+    assert measures.count("evaluate") == len(micro.CASES)
+    assert measures.count("catalog_test") == len(filters.QUERIES)
 
 
 def test_memory_limit_stops_the_run(

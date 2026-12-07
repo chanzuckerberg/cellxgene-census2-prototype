@@ -11,18 +11,34 @@ an earlier run. The shapes are:
 - `corpus_obs`: open every store and read its whole `obs`.
 - `corpus_x`: open every store and read all of `X`, one shard at a time, and keep
   nothing. This measures the time of a full read of `X` without a result in memory.
+- `query`: one named query of `bench.filters` (`--query`). A query in the `anndata`
+  mode runs `get_anndata`, and one in the `keys` mode runs `get_obs` for
+  `dataset_id` only. `--mode` replaces the mode of the query. `--plan off` replaces
+  the plan of the filter with the unknown plan, so the SDK skips the catalog test
+  and reads every `obs` column of each store. The cells stay the same, and the
+  record holds a SHA-256 of the sorted cell keys, so two runs can show that.
+  `--api mapping` gives the SDK the mapping of the query in place of the
+  expression. That is the filter of `main`'s SDK, which has no plan to turn off.
 
 `--workers` is the largest number of stores read at the same time. The record
-holds the elapsed time of the catalog read and of the query. It also holds the
-number of stores and cells, the reads and the payload, and the peak memory.
+holds the elapsed time of the catalog read and of the query, and the CPU time of
+the query. It also holds the number of stores and cells, the reads and the
+payload, and the peak memory. The stores opened are the distinct stores that the
+SDK opens, so each SDK gives the count in the same way.
 
 `--max-rss-gb` is a memory limit. When the peak memory passes it, the process
 prints a record with the status `memory_limit` and stops with exit code 3.
 
     python -m bench.run catalog-500.parquet --shape cell_type --workers 32
+    python -m bench.run catalog-103.parquet --shape query --query or_columns --plan off
+    python -m bench.run catalog-103.parquet --shape query --query liver --api mapping
 """
 
+# The annotations name Narwhals and the filter module, which `main`'s SDK lacks.
+from __future__ import annotations
+
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -35,7 +51,6 @@ from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
-import anndata
 import pandas as pd
 import zarr
 import zarr.storage
@@ -44,20 +59,32 @@ from zarr.abc.store import ByteRequest, Store
 from zarr.core.buffer import Buffer, BufferPrototype
 
 import census2_sdk
+from bench.filters import QUERIES
 from census2_sdk import catalog as _catalog
 
-SHAPES = ("single", "cell_type", "open", "corpus_obs", "corpus_x")
+# The modules of this branch's SDK. `main`'s SDK has none of them, and its runs use
+# `--api mapping`, which needs none.
+try:
+    import narwhals as nw
+
+    from census2_sdk import filter_expr
+    from census2_sdk.typed_columns import obs as typed_obs
+except ImportError:
+    pass
+
+SHAPES = ("single", "cell_type", "open", "corpus_obs", "corpus_x", "query")
 ORGANISM = "homo_sapiens"
 MEMORY_LIMIT_EXIT = 3
 
 
 class Counter:
-    """The reads and the data of every counting store in this process."""
+    """The reads, the data, and the stores of every counting store in this process."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.requests = 0
         self.nbytes = 0
+        self.stores: set[str] = set()
 
     def add(
         self, buffers: Iterable[Buffer | None], requests: int | None = None
@@ -128,6 +155,8 @@ def open_counted(
     uri: str | os.PathLike[str], bucket_clients: _catalog.Clients | None = None
 ) -> zarr.Group:
     """`census2_sdk.catalog.open_store`, through a counting store."""
+    with COUNTER.lock:
+        COUNTER.stores.add(str(uri))
     if _catalog.is_remote(uri):
         bucket, path = _catalog.split_remote(str(uri)) or (str(uri), "")
         base: Store = (bucket_clients or {}).get(bucket) or _catalog.client(bucket)
@@ -238,13 +267,91 @@ def final_record(
     return {**record, "status": "memory_limit", "limit_mb": limit_mb}, MEMORY_LIMIT_EXIT
 
 
+def keys_digest(keys: Iterable[str]) -> str:
+    """The SHA-256 of the sorted cell keys, one on each line."""
+    return hashlib.sha256("\n".join(sorted(keys)).encode()).hexdigest()
+
+
+def unknown_plan(expr: nw.Expr) -> filter_expr.Analysis:
+    """The plan of a filter when `--plan off`: unknown columns, and no catalog test."""
+    return filter_expr.UNKNOWN
+
+
+def run_query(
+    census: census2_sdk.Census,
+    name: str,
+    workers: int,
+    plan: bool,
+    api: str = "expr",
+    mode: str | None = None,
+) -> tuple[dict[str, Any], float, float]:
+    """Run one named query. Give the fields of its record, and the end of the call.
+
+    The end of the call is its elapsed time and its CPU time. `api` is `expr` for
+    the Narwhals expression of this branch, or `mapping` for the mapping of `main`.
+    """
+    query = QUERIES[name]
+    mode = mode or query.mode
+    obs_filter: Any
+    if api == "mapping":
+        if query.mapping is None or not plan:
+            raise ValueError(f"{name}: --api mapping needs a mapping and the plan on")
+        obs_filter = query.mapping
+    else:
+        obs_filter = query.build(typed_obs)
+        analyze = filter_expr.analyze
+        if not plan:
+            filter_expr.analyze = unknown_plan
+    try:
+        if mode == "anndata":
+            adata = census.get_anndata(ORGANISM, obs_filter, max_workers=workers)
+            keys = [] if adata is None else list(adata.obs_names)
+        else:
+            frame = census.get_obs(
+                ORGANISM, obs_filter, column_names=["dataset_id"], max_workers=workers
+            )
+            keys = [] if frame is None else list(frame.index)
+        end, cpu_end = time.monotonic(), time.process_time()
+        # After the timed call: the stores that the catalog proves whole. `main`'s
+        # SDK proves no store whole, and its record holds null.
+        whole = None
+        if api != "mapping":
+            analysis = census2_sdk._plan(obs_filter)
+            rows = census._candidates(ORGANISM, obs_filter, analysis)
+            whole = int(rows["whole"].sum())
+    finally:
+        if api != "mapping":
+            filter_expr.analyze = analyze
+    return (
+        {
+            "query": name,
+            "api": api,
+            "mode": mode,
+            "plan": "on" if plan else "off",
+            "stores_opened": len(COUNTER.stores),
+            "stores_whole": whole,
+            "cells": len(keys),
+            "keys_sha256": keys_digest(keys),
+        },
+        end,
+        cpu_end,
+    )
+
+
 def run(
-    catalog: str, shape: str, workers: int, cell_type: str | None
+    catalog: str,
+    shape: str,
+    workers: int,
+    cell_type: str | None,
+    query: str | None = None,
+    plan: bool = True,
+    api: str = "expr",
+    mode: str | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     census = census2_sdk.open_census([catalog])
     rows = census.catalog[census.catalog["organism"] == ORGANISM]
-    t1 = time.monotonic()
+    t1, c1 = time.monotonic(), time.process_time()
     record: dict[str, Any] = {
         "catalog": catalog,
         "catalog_stores": len(rows),
@@ -252,12 +359,24 @@ def run(
         "workers": workers,
     }
 
-    if shape in ("single", "cell_type"):
+    if shape == "query":
+        if query is None:
+            raise ValueError("the query shape needs --query")
+        original = _catalog.open_store
+        census2_sdk.__dict__["open_store"] = open_counted
+        _catalog.open_store = open_counted
+        try:
+            fields, t2, c2 = run_query(census, query, workers, plan, api, mode)
+        finally:
+            census2_sdk.__dict__["open_store"] = original
+            _catalog.open_store = original
+        record.update(fields)
+    elif shape in ("single", "cell_type"):
         if shape == "single":
-            obs_filter: dict[str, Any] = {"dataset_id": str(rows["dataset_id"].iloc[0])}
+            obs_filter = nw.col("dataset_id") == str(rows["dataset_id"].iloc[0])
         else:
             cell_type = cell_type or pick_cell_type(source_rows(rows))
-            obs_filter = {"cell_type": cell_type}
+            obs_filter = nw.col("cell_type") == cell_type
             record["cell_type"] = cell_type
         # The SDK imports open_store by name, so patch both names, and restore them.
         original = _catalog.open_store
@@ -268,13 +387,10 @@ def run(
         finally:
             census2_sdk.__dict__["open_store"] = original
             _catalog.open_store = original
-        t2 = time.monotonic()
-        record["stores_opened"] = len(
-            _catalog.exclude(
-                census.catalog, ORGANISM, _catalog.canonicalize(obs_filter)
-            )
-        )
-        record["cells"] = int(adata.n_obs) if isinstance(adata, anndata.AnnData) else 0
+        t2, c2 = time.monotonic(), time.process_time()
+        opened = 0 if adata is None else int(adata.uns["census2"]["stores_opened"])
+        record["stores_opened"] = opened
+        record["cells"] = 0 if adata is None else int(adata.n_obs)
     else:
         read: Callable[[str], int] = {
             "open": open_only,
@@ -284,13 +400,14 @@ def run(
         uris = [str(u) for u in rows["store_uri"]]
         with ThreadPoolExecutor(max_workers=workers) as pool:
             cells = sum(pool.map(read, uris))
-        t2 = time.monotonic()
+        t2, c2 = time.monotonic(), time.process_time()
         record["stores_opened"] = len(uris)
         record["cells"] = cells
 
     record.update(
         catalog_seconds=round(t1 - t0, 3),
         query_seconds=round(t2 - t1, 3),
+        cpu_seconds=round(c2 - c1, 3),
         requests=COUNTER.requests,
         mb_payload=round(COUNTER.nbytes / 2**20, 2),
         peak_rss_mb=peak_rss_mb(),
@@ -307,13 +424,28 @@ def main() -> int:
     p.add_argument("--shape", choices=SHAPES, required=True)
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--cell-type", default=None)
+    p.add_argument("--query", choices=sorted(QUERIES), default=None)
+    p.add_argument("--plan", choices=("on", "off"), default="on")
+    p.add_argument("--api", choices=("expr", "mapping"), default="expr")
+    p.add_argument(
+        "--mode", choices=("anndata", "keys"), default=None, help="default: the query's"
+    )
     p.add_argument("--max-rss-gb", type=float, default=None)
     args = p.parse_args()
     limit_mb = None if args.max_rss_gb is None else args.max_rss_gb * 1024
     if limit_mb is not None:
         base = {"catalog": args.catalog, "shape": args.shape, "workers": args.workers}
         guard_memory(limit_mb, base)
-    record = run(args.catalog, args.shape, args.workers, args.cell_type)
+    record = run(
+        args.catalog,
+        args.shape,
+        args.workers,
+        args.cell_type,
+        args.query,
+        args.plan == "on",
+        args.api,
+        args.mode,
+    )
     publish(*final_record(record, limit_mb))
     return 0
 

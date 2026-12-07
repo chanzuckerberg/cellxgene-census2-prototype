@@ -61,9 +61,9 @@ import pandas as pd
 import zarr
 from anndata.io import read_elem
 
-from census2_sdk import catalog, release
+from census2_sdk import catalog, release, schema
 
-MEASURED = census2_dataset_writer.MEASURED_COLUMN
+MEASURED = schema.MEASURED_COLUMN
 
 
 def _require_name(value: str, kind: str) -> None:

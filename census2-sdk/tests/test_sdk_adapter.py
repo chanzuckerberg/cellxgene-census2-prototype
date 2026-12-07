@@ -9,6 +9,7 @@ import anndata as ad
 import build_catalog
 import numpy as np
 import pandas as pd
+import pyarrow as pa  # type: ignore[import-untyped]  # pyarrow has no types
 import pytest
 from harness.canonical import (
     Arrays,
@@ -33,7 +34,7 @@ from scipy import sparse
 from test_sdk import REFERENCE_IDS, STORES, make_store, reference_var, write_one
 
 import census2_sdk
-from census2_sdk import SourceConflict
+from census2_sdk import SourceConflict, filter_expr
 
 PINS = {
     "disease_ontology_term_id": "MONDO:0005109",
@@ -41,21 +42,38 @@ PINS = {
 }
 
 
+# Four cells, with the columns that the clauses of the tests name.
+CELLS = {
+    "cell_type_ontology_term_id": ["CL:0000897", "CL:0000236"] * 2,
+    "tissue": ["brain", "lung", "blood and lymph", "lung"],
+    "sex": ["female", "female", "male", "male"],
+    "disease_ontology_term_id": [
+        "MONDO:0005109 || MONDO:0005445",
+        "MONDO:0005109",
+        "MONDO:0005445",
+        "MONDO:00051090",
+    ],
+    "is_primary_data": [True, False, True, True],
+}
+
+
+def selects(value_filter: str) -> list[int]:
+    """The cells of `CELLS` that the translation of `value_filter` keeps."""
+    expr = translate(value_filter, PINS)
+    values, _ = filter_expr.evaluate(pa.table(CELLS), expr, filter_expr.analyze(expr))
+    return [int(i) for i in np.flatnonzero(values)]
+
+
 def test_translate_takes_equality_membership_and_conjunction() -> None:
-    assert translate("cell_type_ontology_term_id == 'CL:0000897'", PINS) == {
-        "cell_type_ontology_term_id": ["CL:0000897"]
-    }
-    assert translate(
-        "tissue_general in ['brain', 'lung'] and sex == 'female'", PINS
-    ) == {"tissue_general": ["brain", "lung"], "sex": ["female"]}
-    both = "sex in ['female', 'male'] and sex == 'female'"
-    assert translate(both, PINS) == {"sex": ["female"]}
-    assert translate("sex == 'female' and sex == 'male'", PINS) == {"sex": []}
+    assert selects("cell_type_ontology_term_id == 'CL:0000897'") == [0, 2]
+    assert selects("tissue in ['brain', 'lung'] and sex == 'female'") == [0, 1]
+    assert selects("sex in ['female', 'male'] and sex == 'female'") == [0, 1]
+    assert selects("sex == 'female' and sex == 'male'") == []
 
 
 def test_translate_gives_a_multivalued_column_the_bare_term() -> None:
     joined = "disease_ontology_term_id in ['MONDO:0005109 || MONDO:0005445']"
-    assert translate(joined, PINS) == {"disease_ontology_term_id": ["MONDO:0005109"]}
+    assert selects(joined) == [0, 1]
     with pytest.raises(Unsupported):
         translate("disease_ontology_term_id == 'MONDO:0001627 || MONDO:0004975'", PINS)
 
@@ -68,7 +86,7 @@ def test_translate_gives_a_multivalued_column_the_bare_term() -> None:
         "is_primary_data == True and nnz >= 500",
     ],
 )
-def test_translate_refuses_what_the_sdk_cannot_express(value_filter: str) -> None:
+def test_translate_refuses_what_the_adapter_does_not_take(value_filter: str) -> None:
     with pytest.raises(Unsupported):
         translate(value_filter, PINS)
 
@@ -122,10 +140,8 @@ def test_clauses_split_outside_quotes_and_brackets() -> None:
 
 
 def test_translate_reads_quoted_values_and_booleans() -> None:
-    assert translate("tissue == 'blood and lymph'", PINS) == {
-        "tissue": ["blood and lymph"]
-    }
-    assert translate("is_primary_data == True", PINS) == {"is_primary_data": ["True"]}
+    assert selects("tissue == 'blood and lymph'") == [2]
+    assert selects("is_primary_data == True") == [0, 2, 3]
     with pytest.raises(Unsupported):
         translate("tissue == blood", PINS)
 
@@ -145,24 +161,22 @@ QUERY = BoundQuery(
 
 
 class Empty:
-    def get_anndata(
-        self, organism: str, obs_filter: object, layers: object = ()
-    ) -> None:
+    def get_anndata(self, organism: str, obs_filter: object, **kwargs: object) -> None:
         return None
 
 
 def test_answer_lets_an_sdk_defect_fail_the_run() -> None:
     class Broken:
         def get_anndata(
-            self, organism: str, obs_filter: object, layers: object = ()
+            self, organism: str, obs_filter: object, **kwargs: object
         ) -> None:
             raise SourceConflict("the cell key is not unique across the result")
 
     with pytest.raises(SourceConflict):
         answer(QUERY, cast("census2_sdk.Census", Broken()), ["d1"], PINS)
-    unindexed = replace(QUERY, obs_filter="is_primary_data == True")
-    with pytest.raises(Unsupported, match="not a catalog column"):
-        answer(unindexed, cast("census2_sdk.Census", Broken()), ["d1"], PINS)
+    ranged = replace(QUERY, obs_filter="nnz >= 500")
+    with pytest.raises(Unsupported, match="equality and membership only"):
+        answer(ranged, cast("census2_sdk.Census", Broken()), ["d1"], PINS)
     with pytest.raises(NoCells):
         answer(QUERY, cast("census2_sdk.Census", Empty()), ["d1"], PINS)
 
@@ -216,7 +230,7 @@ def test_run_one_fails_when_the_sdk_lacks_a_census_1_gene(
 ) -> None:
     class Stores:
         def get_anndata(
-            self, organism: str, obs_filter: object, layers: object = ()
+            self, organism: str, obs_filter: object, **kwargs: object
         ) -> ad.AnnData:
             return _adata(sdk_genes)
 
@@ -236,7 +250,11 @@ def test_answer_asks_the_sdk_for_the_query_layers(
 
     class Stores:
         def get_anndata(
-            self, organism: str, obs_filter: object, layers: Sequence[str] = ()
+            self,
+            organism: str,
+            obs_filter: object,
+            var_filter: object = None,
+            layers: Sequence[str] = (),
         ) -> ad.AnnData:
             seen.append(list(layers))
             adata = _adata(["g1", "g2"])
@@ -315,7 +333,7 @@ def test_run_one_accepts_only_the_float32_rounding_of_raw_sum(
 
     class Stores:
         def get_anndata(
-            self, organism: str, obs_filter: object, layers: object = ()
+            self, organism: str, obs_filter: object, **kwargs: object
         ) -> ad.AnnData:
             return cells(sdk_obs)
 
@@ -410,7 +428,7 @@ VAR_QUERY = replace(
 
 
 def test_answer_reads_var_through_get_var(stores: pathlib.Path) -> None:
-    """The clamp does not apply. A var filter selects genes after the read."""
+    """The clamp does not apply. The SDK evaluates the var filter."""
     census = census2_sdk.open_census([stores / "catalog.parquet"])
     reference = reference_var(REFERENCE_IDS)
     arrays, notes = answer(VAR_QUERY, census, LUNG[:1], PINS)
@@ -420,10 +438,13 @@ def test_answer_reads_var_through_get_var(stores: pathlib.Path) -> None:
         assert np.array_equal(arrays[name], array), name
     one_name = replace(VAR_QUERY, var_filter="feature_name in ['GENE3', 'GENE7']")
     arrays, notes = answer(one_name, census, LUNG, PINS)
-    assert list(arrays["var.feature_length"]) == [1000, 1000] and len(notes) == 1
-    for var_filter in ("feature_length >= 5", "symbol == 'GENE3'"):
-        with pytest.raises(Unsupported):
-            answer(replace(VAR_QUERY, var_filter=var_filter), census, LUNG, PINS)
+    assert list(arrays["var.feature_length"]) == [1000, 1000] and notes == []
+    with pytest.raises(Unsupported):
+        answer(replace(VAR_QUERY, var_filter="feature_length >= 5"), census, LUNG, PINS)
+    # A column that var does not hold is an error of the query, so the run fails.
+    symbol = replace(VAR_QUERY, var_filter="symbol == 'GENE3'")
+    with pytest.raises(ValueError, match=r"var has no column \['symbol'\]"):
+        answer(symbol, census, LUNG, PINS)
 
 
 @pytest.mark.parametrize(
