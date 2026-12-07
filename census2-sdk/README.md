@@ -120,13 +120,33 @@ The result holds:
 - `layers["normalized"]`, with `layers=["normalized"]`: the Census 1 normalized values, which the
   SDK calculates from the counts on read. The SDK does not round them to 15 mantissa bits as
   Census 1 does, so they differ from Census 1 by less than 2^-15 relative.
-- `var`, the pinned gene reference for the organism (GENCODE v48 for human, 78,894 rows)
+- `var`, the pinned gene reference for the organism (GENCODE v48 for human, 78,894 genes). With
+  `var_ids`, `var` holds the selected genes only.
 - `obs`, the columns that all selected stores hold, which include `dataset_id` and
   `observation_joinid`
 - `obs_names`, `<dataset_id>_<observation_joinid>`. The index has no name, so `write_h5ad` and
   `write_zarr` accept the result.
 - `uns["census2"]`, the sources, the releases among them, the count of catalog rows for the
   organism, and the count of stores opened
+
+`var_ids` selects genes by `feature_id`, which is the index of `get_var`:
+
+```python
+adata = census.get_anndata(
+    "homo_sapiens",
+    obs_filter={"tissue": "lung"},
+    var_ids=["ENSG00000141510", "ENSG00000012048"],
+)
+```
+
+The result then holds only these genes in `var`, in `X`, and in each layer. The genes are in
+reference order, as in `get_var`, and the SDK ignores the order and the duplicates of `var_ids`. A
+`feature_id` that the reference does not hold raises `ValueError`. The normalized values of a gene
+are the same with and without `var_ids`, because the SDK calculates them from every gene of a cell.
+
+With `var_ids`, the SDK reads the same data from each store as without it, so the read time is the
+same. It removes the other genes of a store before it concatenates the stores. Thus the memory of
+the result increases with the number of selected genes.
 
 When no cell matches, `get_anndata` returns an AnnData with zero rows, as Census 1 does. The result
 has the `obs` columns with their types, the `var` above, each layer of `layers`, and
