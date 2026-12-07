@@ -49,19 +49,18 @@ def main() -> int:
     with open(args.manifest) as fh:
         records = [json.loads(line) for line in fh if line.strip()]
 
+    # The report covers the datasets of the manifest. An output directory can
+    # also hold the receipts of another run, so the report leaves those out.
+    manifest_ids = {record["dataset_version_id"] for record in records}
     receipts: list[Receipt] = []
     for path in args.receipts:
         with open(path) as fh:
-            receipts.append(json.load(fh))
+            receipt = json.load(fh)
+        if receipt["dataset_version_id"] in manifest_ids:
+            receipts.append(receipt)
+    outside = len(args.receipts) - len(receipts)
 
     by_version_id = {r["dataset_version_id"]: r for r in receipts}
-    manifest_ids = {record["dataset_version_id"] for record in records}
-    for version_id in by_version_id:
-        if version_id not in manifest_ids:
-            raise ValueError(
-                f"the receipt of dataset {version_id} names a dataset that "
-                f"{args.manifest} does not list"
-            )
     per_dataset = []
     for record in records:
         version_id = record["dataset_version_id"]
@@ -174,6 +173,11 @@ def main() -> int:
         print(f"report: CHECK FAILED {vid}", file=sys.stderr)
     for vid in no_receipt:
         print(f"report: NO RECEIPT {vid}", file=sys.stderr)
+    if outside:
+        print(
+            f"report: left out {outside} receipts of datasets outside the manifest",
+            file=sys.stderr,
+        )
 
     return 1 if failed else 0
 

@@ -90,11 +90,21 @@ class IngestionReportTest(unittest.TestCase):
         self.assertIn("wrote no receipt", per_dataset[1]["failure_reason"])
         self.assertIn("NO RECEIPT b", done.stderr)
 
-    def test_stops_on_a_receipt_of_a_dataset_outside_the_manifest(self):
+    def test_leaves_out_a_receipt_of_a_dataset_outside_the_manifest(self):
+        # One output directory can hold the receipts of two manifests.
         with tempfile.TemporaryDirectory() as d:
-            done = run_report(Path(d), ["a"], ["a", "z"])
-        self.assertNotEqual(done.returncode, 0)
-        self.assertIn("the receipt of dataset z", done.stderr)
+            tmp = Path(d)
+            done = run_report(tmp, ["a"], ["a", "z"])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            report = json.loads((tmp / "report.json").read_text())
+
+        self.assertEqual(report["datasets"], 1)
+        self.assertEqual(report["not_admitted"], 1)
+        self.assertEqual(report["source_bytes"], 10)
+        self.assertEqual(
+            [d["dataset_version_id"] for d in report["per_dataset"]], ["a"]
+        )
+        self.assertIn("left out 1 receipts", done.stderr)
 
 
 if __name__ == "__main__":

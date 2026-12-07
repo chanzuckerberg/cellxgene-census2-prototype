@@ -170,7 +170,8 @@ The run report lists every dataset of the manifest with its receipt, under `per_
 fails on each attempt writes no receipt, and the run continues. For that dataset, the report gives
 a `failure_reason` in place of the receipt, and `no_receipt` holds its `dataset_version_id`. The
 reason says that the task failed. The error itself is in the task log, and `trace.txt` gives the
-exit status of each attempt.
+exit status of each attempt. The report covers the datasets of the manifest, so it leaves out a
+receipt of a dataset that the manifest does not list.
 
 The per-gene nnz file holds, for each gene of the store's `var`, the number of cells with a nonzero
 count (design 3.4). The task counts them from the written store with
