@@ -2,7 +2,8 @@
 
 These cover the properties the module docstring promises, because a caller
 relies on them: the round trip, the gene projection, the slot policy, admission
-as a normal outcome, the memory contract, provenance, and destination handling.
+as a normal outcome, the memory contract, the cell order, provenance, and
+destination handling.
 
 The gene reference is a 24-row file in a `refdata` directory, staged for every
 test, and the default configuration names it. Its order is the reverse of the
@@ -192,10 +193,27 @@ def projected(adata: Any) -> np.ndarray[Any, Any]:
     return out
 
 
+def source_positions(dest: Path) -> np.ndarray[Any, Any]:
+    """The store position of each kept source cell, in source order.
+
+    A store holds its cells in cell order, so a test finds a source cell by its
+    cell key. The fixture's `observation_joinid` is `j<i>` for source cell `i`.
+    """
+    obs: Any = read_elem(zarr.open_consolidated(dest, mode="r")["obs"])
+    return np.argsort([int(joinid[1:]) for joinid in obs.index])
+
+
+def stored_obs(dest: Path) -> pd.DataFrame:
+    """The `obs` of a store, with the cells back in source order."""
+    obs: Any = read_elem(zarr.open_consolidated(dest, mode="r")["obs"])
+    return cast("pd.DataFrame", obs.iloc[source_positions(dest)])
+
+
 def stored_x(dest: Path) -> sp.csr_matrix:
+    """The `X` of a store, with the cells back in source order."""
     x: Any = read_elem(zarr.open_consolidated(dest, mode="r")["X"])
     assert isinstance(x, (sp.csr_matrix, sp.csr_array)), type(x)
-    return sp.csr_matrix(x)
+    return sp.csr_matrix(x)[source_positions(dest)]
 
 
 def values(array: Any) -> np.ndarray[Any, Any]:
@@ -223,7 +241,11 @@ def test_round_trip(tmp_path: Path, dense: bool, raw: bool) -> None:
     # Compare through read_elem, the same surface a reader uses. Reaching into
     # the layout instead is misleading: obs/_index reads back as a group.
     obs: Any = read_elem(store["obs"])
-    assert list(obs.index) == list(source.obs.index)
+    # The store holds the cells in cell order, and the index is the cell key.
+    assert obs.index.name == "observation_joinid"
+    assert list(obs.index) != list(source.obs["observation_joinid"])
+    obs = stored_obs(dest)
+    assert list(obs.index) == list(source.obs["observation_joinid"])
     # The store holds the schema's columns, `dataset_id` first, with the
     # source's values.
     assert list(obs.columns) == OBS_NAMES
@@ -847,13 +869,13 @@ def test_the_store_keeps_only_the_cells_that_pass(
 
     assert result["dropped_cells"] == {"tissue_type": 10, "assay": 0, "primary_data": 0}
     root = zarr.open_consolidated(str(dest))
-    obs: Any = read_elem(root["obs"])
-    assert list(obs.index) == list(adata.obs_names[~culture])
+    obs = stored_obs(dest)
+    assert list(obs.index) == list(adata.obs["observation_joinid"][~culture])
     assert list(obs["tissue_type"].cat.categories) == ["tissue"]
     np.testing.assert_array_equal(stored_x(dest).toarray(), projected(adata)[~culture])
     if all_slots:
         obsm: Any = read_elem(root["obsm"])
-        pca = obsm["X_pca"]
+        pca = obsm["X_pca"][source_positions(dest)]
         np.testing.assert_array_equal(pca, adata.obsm["X_pca"][~culture])
 
 
@@ -902,7 +924,7 @@ def test_the_store_holds_tissue_general(tmp_path: Path) -> None:
 
     create(source, dest, refdata=tmp_path / "refdata")
 
-    obs: Any = read_elem(zarr.open_consolidated(str(dest))["obs"])
+    obs = stored_obs(dest)
     pair = ["tissue_general", "tissue_general_ontology_term_id"]
     assert list(obs.columns[-7:-5]) == pair
     assert list(obs["tissue_general"]) == list(np.where(retina, "eye", "lung"))
@@ -948,7 +970,7 @@ def test_row_stats_merge_duplicates_and_keep_precision() -> None:
 def test_the_store_holds_the_count_statistics(tmp_path: Path) -> None:
     dest, _ = written(tmp_path, raw=True)
     source: Any = anndata.read_h5ad(tmp_path / "source.h5ad")
-    obs: Any = read_elem(zarr.open_consolidated(dest, mode="r")["obs"])
+    obs = stored_obs(dest)
     x = projected(source)
 
     np.testing.assert_array_equal(obs["raw_sum"], x.sum(axis=1, dtype=np.float64))
@@ -1230,6 +1252,181 @@ def test_write_refuses_obs_for_another_dataset(tmp_path: Path) -> None:
     assert not (tmp_path / "store.zarr").exists()
 
 
+# --- the cell order -------------------------------------------------------------
+
+ORDER_COLUMNS = {
+    "cell_type_ontology_term_id": ["CL:0000236", "CL:0000624", "CL:0000084"],
+    "tissue_ontology_term_id": ["UBERON:0002048", "UBERON:0000966"],
+    "assay_ontology_term_id": ["EFO:0009922", "EFO:0009899"],
+    "disease_ontology_term_id": ["PATO:0000461", "MONDO:0005011"],
+    "donor_id": ["d2", "d10", "d1"],
+}
+
+
+def unordered_dataset(n_obs: int, **kwargs: Any) -> anndata.AnnData:
+    """A dataset whose cells differ in each column of the cell order, with ties.
+
+    The cell type labels sort in the opposite order of the term ids. A quarter
+    of the cells are cell culture, and the cell filters drop them.
+    """
+    adata = dataset(n_obs, **kwargs)
+    rng = np.random.default_rng(1)
+    for name, terms in ORDER_COLUMNS.items():
+        adata.obs[name] = pd.Categorical(rng.choice(terms, n_obs))
+    labels = {"CL:0000084": "c", "CL:0000236": "b", "CL:0000624": "a"}
+    adata.obs["cell_type"] = pd.Categorical(
+        adata.obs["cell_type_ontology_term_id"].astype(str).map(labels)
+    )
+    adata.obs["tissue_type"] = pd.Categorical(
+        np.where(np.arange(n_obs) % 4 == 0, "primary cell culture", "tissue")
+    )
+    return adata
+
+
+def expected_order(obs: pd.DataFrame) -> np.ndarray[Any, Any]:
+    """The source position of each kept cell, in the order that a store holds.
+
+    A stable sort of the column values as strings, apart from the writer's code.
+    """
+    kept = obs[obs["tissue_type"].astype(str) == "tissue"]
+    names = list(ORDER_COLUMNS)
+    by_value = kept[names].astype(str).sort_values(names, kind="stable")
+    return np.asarray(obs.index.get_indexer(by_value.index))
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_the_store_holds_its_cells_in_cell_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dense: bool
+) -> None:
+    """Design 1.4: cell type, tissue, assay, disease, donor, then source position."""
+    # A small block size gives several source blocks and several output blocks.
+    monkeypatch.setattr(census2_dataset_writer, "BLOCK_BYTES", 256)
+    blocks: list[int] = []
+    sorted_block = census2_dataset_writer._sorted_block
+
+    def counted(scratch: Path, j: int, *args: Any) -> sp.csr_matrix:
+        blocks.append(j)
+        return sorted_block(scratch, j, *args)
+
+    monkeypatch.setattr(census2_dataset_writer, "_sorted_block", counted)
+    source = tmp_path / "source.h5ad"
+    dest = tmp_path / "store.zarr"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    adata = unordered_dataset(400, n_var=20, dense=dense, extras=True)
+    adata.write_h5ad(source)
+    order = expected_order(cast("pd.DataFrame", adata.obs))
+    assert len(order) == 300
+    assert not np.array_equal(order, np.sort(order))
+
+    create(
+        source,
+        dest,
+        config={"all_slots": True},
+        refdata=tmp_path / "refdata",
+        scratch=scratch,
+    )
+
+    root: Any = zarr.open_consolidated(dest, mode="r")
+    obs: Any = read_elem(root["obs"])
+    assert list(obs.index) == [f"j{i}" for i in order]
+    # The ids give the order, and the labels do not.
+    cell_types = list(obs["cell_type_ontology_term_id"].astype(str))
+    assert cell_types == sorted(cell_types)
+    assert list(obs["cell_type"].astype(str)) != sorted(obs["cell_type"].astype(str))
+    # X and the other slots of a cell move with it.
+    x: Any = read_elem(root["X"])
+    np.testing.assert_array_equal(x.toarray(), projected(adata)[order])
+    np.testing.assert_array_equal(obs["nnz"], np.count_nonzero(x.toarray(), axis=1))
+    obsm: Any = read_elem(root["obsm"])
+    np.testing.assert_array_equal(obsm["X_pca"], adata.obsm["X_pca"][order])
+    # The sort went through several output blocks, and it deleted its files.
+    assert len(set(blocks)) > 1
+    assert list(scratch.iterdir()) == []
+
+
+def test_cells_that_are_equal_in_the_order_columns_keep_the_source_order() -> None:
+    obs = cxg_obs(6, np.random.default_rng(0))
+    obs["cell_type_ontology_term_id"] = pd.Categorical(
+        ["CL:2", "CL:10", "CL:2", "CL:10", "CL:2", "CL:10"]
+    )
+    obs["donor_id"] = ["d1", "d1", "d1", "d0", "d1", "d1"]
+    # "CL:10" sorts before "CL:2" as a string, and donor d0 is first in its cell type.
+    assert census2_dataset_writer.cell_order(obs).tolist() == [3, 1, 5, 0, 2, 4]
+
+
+def test_an_output_block_is_bounded_in_values_and_in_rows() -> None:
+    edges = census2_dataset_writer._block_edges
+    # 20 rows hold 1 value and 5 rows hold 4, so each block reaches the mean of 10 values.
+    values = np.array([1] * 20 + [4] * 5, dtype=np.int64)
+    assert edges(values, 4, 100).tolist() == [0, 10, 20, 23, 25]
+    # The row bound ends a block that the values do not fill.
+    assert edges(values, 4, 6).tolist() == [0, 6, 12, 18, 22, 25]
+    # Every value of this source is an explicit zero, so the rows alone bound a block.
+    assert edges(np.zeros(25, dtype=np.int64), 4, 10).tolist() == [0, 10, 20, 25]
+
+
+def test_a_null_sorts_after_every_value() -> None:
+    obs = cxg_obs(4, np.random.default_rng(0))
+    obs["cell_type_ontology_term_id"] = pd.Categorical(["CL:2", None, "CL:1", None])
+    assert census2_dataset_writer.cell_order(obs).tolist()[:2] == [2, 0]
+    for name in census2_dataset_writer.CELL_ORDER:
+        obs[name] = pd.Categorical([None] * 4)
+    assert census2_dataset_writer.cell_order(obs).tolist() == [0, 1, 2, 3]
+
+
+def test_a_dataset_in_cell_order_needs_no_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def spill(*args: Any) -> None:
+        raise AssertionError("the cells are in order, so no row moves")
+
+    monkeypatch.setattr(census2_dataset_writer, "_spill_rows", spill)
+    source = tmp_path / "source.h5ad"
+    adata = dataset()
+    for name in census2_dataset_writer.CELL_ORDER:
+        adata.obs[name] = pd.Categorical([adata.obs[name].iloc[0]] * adata.n_obs)
+    adata.write_h5ad(source)
+    dest = tmp_path / "store.zarr"
+    create(source, dest, refdata=tmp_path / "refdata")
+    obs: Any = read_elem(zarr.open_consolidated(dest, mode="r")["obs"])
+    assert list(obs.index) == list(adata.obs["observation_joinid"])
+
+
+def test_write_sorts_a_matrix_in_memory(tmp_path: Path) -> None:
+    source = tmp_path / "source.h5ad"
+    dest = tmp_path / "store.zarr"
+    adata = unordered_dataset(40)
+    adata.write_h5ad(source)
+    with h5py.File(source) as f:
+        built, result = build(f, refdata=tmp_path / "refdata")
+        assert built is not None
+        x: Any = built.X
+        built.X = x.compute()
+    summary = census2_dataset_writer.summary_record(result)
+    census2_dataset_writer.write(built, dest, summary=summary)
+    order = expected_order(cast("pd.DataFrame", adata.obs))
+    root: Any = zarr.open_consolidated(dest, mode="r")
+    obs: Any = read_elem(root["obs"])
+    assert list(obs.index) == [f"j{i}" for i in order]
+    stored: Any = read_elem(root["X"])
+    np.testing.assert_array_equal(stored.toarray(), projected(adata)[order])
+
+
+def test_write_needs_the_columns_of_the_cell_order(tmp_path: Path) -> None:
+    source = tmp_path / "source.h5ad"
+    dest = tmp_path / "store.zarr"
+    dataset().write_h5ad(source)
+    with h5py.File(source) as f:
+        adata, result = build(f, refdata=tmp_path / "refdata")
+        assert adata is not None
+        adata.obs = cast("pd.DataFrame", adata.obs).drop(columns="donor_id")
+        summary = census2_dataset_writer.summary_record(result)
+        with pytest.raises(ValueError, match="donor_id.*of the cell order"):
+            census2_dataset_writer.write(adata, dest, summary=summary)
+    assert not dest.exists()
+
+
 # --- the store format module -------------------------------------------------
 
 
@@ -1278,8 +1475,7 @@ def test_obs_columns_hold_their_kinds(tmp_path: Path) -> None:
         elif col_type is census2_dataset_writer.ColType.FLOAT64:
             assert column.dtype == np.float64, name
         else:
-            assert not isinstance(column.dtype, pd.CategoricalDtype), name
-            assert all(isinstance(v, str) for v in column), name
+            raise AssertionError(f"{name} has the unknown type {col_type}")
 
 
 def test_a_string_source_column_becomes_categorical() -> None:
@@ -1339,6 +1535,8 @@ def test_a_repeated_cell_key_fails_with_the_values_named(tmp_path: Path) -> None
 
     record = dict(GOOD_RECORD, dataset_id="dataset-1")
     census2_dataset_writer.add_dataset_id(adata, "dataset-1")
+    obs = cast("pd.DataFrame", adata.obs)
+    adata.obs = obs.set_index("observation_joinid")
     with pytest.raises(ValueError, match="such as j1, j3"):
         census2_dataset_writer.write(adata, dest, summary=cast(Any, record))
     assert not dest.exists()
@@ -1349,11 +1547,69 @@ def test_a_write_refuses_a_null_cell_key(tmp_path: Path) -> None:
     dest = tmp_path / "store.zarr"
     adata = dataset(6)
     census2_dataset_writer.add_dataset_id(adata, "dataset-1")
-    adata.obs["observation_joinid"] = ["j0", "j1", None, "j3", "j4", "j5"]
+    keys = pd.Index(["j0", "j1", None, "j3", "j4", "j5"], name="observation_joinid")
+    obs = cast("pd.DataFrame", adata.obs).drop(columns="observation_joinid")
+    adata.obs = obs.set_index(keys)
     record = dict(GOOD_RECORD, dataset_id="dataset-1")
     with pytest.raises(ValueError, match="observation_joinid holds a null"):
         census2_dataset_writer.write(adata, dest, summary=cast(Any, record))
     assert not dest.exists()
+
+
+def test_the_cell_key_is_the_one_string_array_of_a_cell(tmp_path: Path) -> None:
+    """Design 1.6: `observation_joinid` is the index of `obs`, and no column repeats it."""
+    dest, _ = written(tmp_path)
+    source: Any = anndata.read_h5ad(tmp_path / "source.h5ad")
+    obs: Any = zarr.open_consolidated(dest, mode="r")["obs"]
+    assert (
+        obs.attrs["_index"] == census2_dataset_writer.OBS_INDEX == "observation_joinid"
+    )
+    assert obs.attrs["column-order"] == OBS_NAMES
+    # The store holds one array for each column and one for the index, and no
+    # array for the cell names of the source.
+    names = sorted(obs.keys())
+    assert names == sorted([*OBS_NAMES, "observation_joinid"])
+    assert obs["observation_joinid"].attrs["encoding-type"] == "nullable-string-array"
+    strings = [
+        name
+        for name in names
+        if obs[name].attrs["encoding-type"].endswith("string-array")
+    ]
+    assert strings == ["observation_joinid"]
+
+    # anndata reads the store, and the result writes to h5ad.
+    store = anndata.read_zarr(dest)
+    assert store.obs.index.name == "observation_joinid"
+    assert sorted(store.obs_names) == sorted(source.obs["observation_joinid"])
+    assert not set(store.obs_names) & set(source.obs_names)
+    store.write_h5ad(tmp_path / "store.h5ad")
+    back = anndata.read_h5ad(tmp_path / "store.h5ad")
+    assert list(back.obs_names) == list(store.obs_names)
+
+
+@pytest.mark.parametrize("change", ["index name", "column"])
+def test_write_needs_the_cell_key_as_the_index(tmp_path: Path, change: str) -> None:
+    source = tmp_path / "source.h5ad"
+    dest = tmp_path / "store.zarr"
+    dataset().write_h5ad(source)
+    with h5py.File(source) as f:
+        adata, result = build(f, refdata=tmp_path / "refdata")
+        assert adata is not None
+        obs = cast("pd.DataFrame", adata.obs)
+        if change == "index name":
+            adata.obs = obs.rename_axis("barcode")
+        else:
+            adata.obs = obs.assign(observation_joinid=list(obs.index))
+        summary = census2_dataset_writer.summary_record(result)
+        with pytest.raises(ValueError, match="the index of obs must be observation"):
+            census2_dataset_writer.write(adata, dest, summary=summary)
+    assert not dest.exists()
+
+
+def test_the_cell_key_is_not_a_dropped_column(tmp_path: Path) -> None:
+    _, result = written(tmp_path)
+    assert result["dropped_obs_columns"] == []
+    assert "observation_joinid" not in OBS_NAMES
 
 
 def test_obs_schema_names_are_unique_and_dataset_id_first() -> None:

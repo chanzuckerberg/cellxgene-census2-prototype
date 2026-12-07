@@ -82,9 +82,8 @@ def stores(tmp_path_factory: pytest.TempPathFactory) -> Path:
         obs = pd.DataFrame(
             {
                 "dataset_id": pd.Categorical([f"ds-{k}"] * n_obs),
-                "observation_joinid": [f"j{i}" for i in range(n_obs)],
             },
-            index=[str(i) for i in range(n_obs)],
+            index=pd.Index([f"j{i}" for i in range(n_obs)], name="observation_joinid"),
         )
         obs["cell_type"] = pd.Categorical(["T cell"] * n_obs)
         var = pd.DataFrame({"feature_id": genes}, index=genes)

@@ -26,6 +26,7 @@ Keep `f` open until `write` returns, because `X` is a dask graph until then
 (see Memory). `create` does this itself when it receives a path.
 
 `slots_of(adata)` lists what a store written from an AnnData will hold.
+`cell_order(obs)` gives the order of the cells in a store.
 `read_summary(dest)` returns the summary record of a store. `gene_nnz(dest)`
 counts, for each gene of a written store, the cells with a nonzero count.
 `load_config(path)`
@@ -41,6 +42,7 @@ Decisions
 slot policy, harmonize.
 It then adds the `dataset_id` column to `obs`. A source `obs` that already has
 a `dataset_id` column is an error, because that name belongs to the store.
+`write` then sorts the cells; see Cell order.
 
 1. Admission (`admit`) decides whether the dataset belongs in Census 2. A
    rejection is a normal result: `build` returns no AnnData and a reason,
@@ -108,6 +110,19 @@ keeps its dataset when stores are concatenated.
 `write` adds the record after anndata writes the store and its consolidated
 metadata, so the record is the last write.
 
+Cell order
+----------
+A store holds its cells in the order that `cell_order` gives (design 1.4). The
+cells are sorted by the `CELL_ORDER` columns of `obs`: cell type, then tissue,
+assay, disease, and donor. Cells that are equal in the five columns keep their
+source order. A query that filters by cell type thus keeps cells that are
+adjacent in the store. The SDK then reads a small number of row ranges of `X`.
+
+`write` applies the order, so `build` returns the cells in source order. A
+cell has another position in the store than in the source, and it keeps its
+`observation_joinid`, which is the index of `obs`. Compare a store with its
+source by `observation_joinid`.
+
 Receipt
 -------
 A receipt is the JSON a pipeline writes beside a store, about one run of the
@@ -133,6 +148,20 @@ is 50 GiB. Two rules follow:
   Row-wise work maps over blocks, and a subset of the AnnData keeps `obs`,
   `var`, `X`, and the other slots aligned.
 
+`write` sorts a lazy `X` through local files, in two passes. The first pass
+computes one row block at a time, in source order. It appends each row to the
+files of the output block that receives the row. The second pass is the
+write. anndata asks for one output block at a time, and the block comes from
+its files.
+
+An output block ends when it holds the mean number of nonzero values of a
+source block, or the largest row count of a source block. Thus the memory
+use of the sort also follows the block size. The
+files hold 8 bytes for each stored value of a float32 `X`, and 16 bytes for
+each cell. `write` puts them in a temporary directory under `scratch` and
+deletes them when it returns. A dataset whose cells are already in order
+needs no files.
+
 `add_obs_stats` maps over the blocks and computes one row of statistics for
 each cell, so `build` reads `X` once and the write reads it again. The
 statistics are `obs` columns, and `write_zarr` writes `obs` and computes `X`
@@ -152,9 +181,12 @@ from __future__ import annotations
 
 import contextlib
 import importlib.metadata
+import itertools
 import os
+import tempfile
 import threading
 from collections.abc import Iterable, Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypedDict, assert_never, cast
 
 import anndata
@@ -167,6 +199,7 @@ import scipy.sparse as sp
 import zarr
 from anndata.experimental import read_elem_lazy
 from anndata.io import read_elem
+from dask.delayed import delayed
 from zarr.abc.store import Store
 
 from . import assays, genes, tissues
@@ -178,6 +211,7 @@ from .store_format import DERIVED_OBS_COLUMNS as DERIVED_OBS_COLUMNS
 from .store_format import GENE_NNZ_VERSION as GENE_NNZ_VERSION
 from .store_format import MEASURED_COLUMN as MEASURED_COLUMN
 from .store_format import OBS_COLUMNS as OBS_COLUMNS
+from .store_format import OBS_INDEX as OBS_INDEX
 from .store_format import SUMMARY_KEY as SUMMARY_KEY
 from .store_format import SUMMARY_NAMESPACE as SUMMARY_NAMESPACE
 from .store_format import SUMMARY_VERSION as SUMMARY_VERSION
@@ -243,8 +277,19 @@ BLOCK_BYTES = 64 * 1024**2
 # on it: a store's location is its dataset version alone. v2 adds the fixed `obs`
 # schema, the Census 1 cell filters, `tissue_general`, the count statistics, the
 # `measured` column of `var`, and `X/indices` in the smallest unsigned integer
-# type that holds the gene count.
-RECIPE = "v2"
+# type that holds the gene count. v3 sorts the cells of a store by `CELL_ORDER`
+# and makes the `observation_joinid` the index of `obs`, in place of a column.
+RECIPE = "v3"
+
+# The `obs` columns that give the order of the cells in a store, the most
+# significant column first. See `cell_order`.
+CELL_ORDER = (
+    "cell_type_ontology_term_id",
+    "tissue_ontology_term_id",
+    "assay_ontology_term_id",
+    "disease_ontology_term_id",
+    "donor_id",
+)
 
 # anndata 0.13 writes Zarr v3 by default. Recorded, so that a reader does not
 # have to infer it.
@@ -524,10 +569,15 @@ def project_obs(
     that the CxG schema requires in every dataset, plus columns that it adds.
     This step copies the CxG columns, every column of `OBS_COLUMNS` except
     `DERIVED_OBS_COLUMNS`, in schema order, and gives each one its type: a
-    categorical with the sorted observed values as string categories, NumPy
-    `bool` for `is_primary_data`, and plain strings for `observation_joinid`.
-    The source index stays. Every other source column goes: the result reports
-    them in `dropped_obs_columns`.
+    categorical with the sorted observed values as string categories, and
+    NumPy `bool` for `is_primary_data`.
+
+    The source `observation_joinid` becomes the index of `obs`, as plain
+    strings, under the name `OBS_INDEX`. It is thus the one string array that a
+    store holds for each cell, and `obs` has no column of that name. The source
+    index, which holds the cell names of the dataset such as barcodes, goes.
+    Every other source column goes also, and the result reports those columns
+    in `dropped_obs_columns`.
 
     It raises `ValueError` when the source lacks a schema column, when a column
     holds a null, when `is_primary_data` is not boolean, or when
@@ -548,15 +598,19 @@ def project_obs(
         for name, col_type in OBS_COLUMNS
         if name not in DERIVED_OBS_COLUMNS
     ]
-    missing = [name for name, _ in columns if name not in obs.columns]
+    names = [*(name for name, _ in columns), OBS_INDEX]
+    missing = [name for name in names if name not in obs.columns]
     if missing:
         raise ValueError(f"the source obs lacks the schema columns {missing}")
+    _require_unique(obs[OBS_INDEX], OBS_INDEX)
+    keys = obs[OBS_INDEX].astype(str).to_numpy(dtype=object)
+    # Each column goes in as an array, because a Series aligns on the source index.
     adata.obs = pd.DataFrame(
         {
-            name: _project_obs_column(obs[name], name, col_type)
+            name: _project_obs_column(obs[name], name, col_type).array
             for name, col_type in columns
         },
-        index=obs.index,
+        index=pd.Index(keys, name=OBS_INDEX),
     )
     return adata
 
@@ -583,12 +637,6 @@ def _project_obs_column(column: pd.Series, name: str, col_type: ColType) -> pd.S
         if str(column.dtype) == "boolean":
             return column.astype(bool)
         raise ValueError(f"obs {name} is {column.dtype}, not boolean")
-    if col_type is ColType.STRING:
-        values = pd.Series(
-            column.astype(str).to_numpy(dtype=object), index=column.index
-        )
-        _require_unique(values, name)
-        return values
     if col_type is ColType.INT64 or col_type is ColType.FLOAT64:
         return column.astype(col_type.value)
     assert_never(col_type)
@@ -816,7 +864,8 @@ def build(
     outcome. `result` always carries the identifiers, `admitted`, `reason`, and
     `slots`. `slots` describes the object after `harmonize`, so it reports what
     a store will hold. After `harmonize`, `build` adds the `dataset_id` column
-    to `obs`; see `add_dataset_id`. The AnnData is thus what the store holds.
+    to `obs`; see `add_dataset_id`. The AnnData thus holds what the store holds,
+    with the cells in source order. `write` sorts the cells; see `cell_order`.
 
     Raises `ValueError` when the source `obs` already has a `dataset_id` column.
     That name belongs to the store, and the writer does not decide what to do
@@ -893,7 +942,8 @@ def build(
     counts_var = adata.raw.var if adata.raw is not None else adata.var
     features = [str(i) for i in counts_var.index]
     adata = harmonize(adata, config, refdata)
-    kept = set(adata.obs.columns)
+    # The source `observation_joinid` column is the index of the store's `obs`.
+    kept = {*adata.obs.columns, OBS_INDEX}
     stored = set(adata.var.index.astype(str))
     add_dataset_id(adata, dataset_id)
     # harmonize projects onto the reference that `gene_references` names for
@@ -948,6 +998,171 @@ def _thread_limit(threads: int | None) -> contextlib.AbstractContextManager[Any]
     return contextlib.nullcontext()
 
 
+def cell_order(obs: pd.DataFrame) -> npt.NDArray[np.intp]:
+    """The order of the cells in a store, as positions in `obs`.
+
+    Element `i` of the result is the position, in `obs`, of the cell that the
+    store holds at position `i`. The cells are sorted by the `CELL_ORDER`
+    columns: cell type, then tissue, assay, disease, and donor. The sort
+    compares the values of a column as strings, so an ontology column sorts by
+    its term id. Cells that are equal in the five columns keep their order in
+    `obs`, which is the source order. A null sorts after every value.
+
+    Raises `ValueError` when `obs` lacks a `CELL_ORDER` column.
+    """
+    missing = [name for name in CELL_ORDER if name not in obs.columns]
+    if missing:
+        raise ValueError(f"obs lacks the columns {missing} of the cell order")
+    keys = []
+    for name in CELL_ORDER:
+        column = obs[name]
+        if not isinstance(column.dtype, pd.CategoricalDtype):
+            column = column.astype("category")
+        # Rank the categories, not one string for each cell.
+        names = np.asarray(column.cat.categories.astype(str), dtype=object)
+        # The last rank is for a null, whose code is -1.
+        rank = np.full(len(names) + 1, len(names), dtype=np.intp)
+        rank[np.argsort(names, kind="stable")] = np.arange(len(names))
+        keys.append(rank[column.cat.codes.to_numpy()])
+    # lexsort takes the most significant key last, and it is stable.
+    return np.lexsort(tuple(reversed(keys)))
+
+
+def _block_edges(
+    values: npt.NDArray[np.int64], n_blocks: int, max_rows: int
+) -> npt.NDArray[np.intp]:
+    """The first row of each output block, and the row count at the end.
+
+    `values` is the number of nonzero values of each row, in store order. A
+    block ends at the row that brings it to the mean number of nonzero values
+    of `n_blocks` equal blocks. A block also ends at `max_rows` rows, because a
+    source can store explicit zeros, and `values` does not count them.
+    """
+    total = np.cumsum(values)
+    per_block = max(1, int(total[-1]) // max(n_blocks, 1))
+    edges = [0]
+    while edges[-1] < len(total):
+        start = edges[-1]
+        before = int(total[start - 1]) if start else 0
+        full = int(np.searchsorted(total, before + per_block, side="left")) + 1
+        edges.append(min(full, start + max_rows, len(total)))
+    return np.asarray(edges, dtype=np.intp)
+
+
+def _spill_rows(
+    x: da.Array,
+    position: npt.NDArray[np.intp],
+    edges: npt.NDArray[np.intp],
+    index_dtype: type[np.signedinteger[Any]],
+    scratch: Path,
+) -> None:
+    """Append each row of `x` to the files of its output block, as the first pass.
+
+    `position` is the store position of each row of `x`. Output block `j`
+    holds the store positions from `edges[j]` to `edges[j + 1]`, and it has
+    three files in `scratch`. `j.rows` holds the store position and the number
+    of stored values of each row, `j.data` holds the values, and `j.indices`
+    holds the gene positions. The rows of one output block arrive in the order
+    of the source blocks, and `_sorted_block` puts them in store order.
+    """
+    row = 0
+    for i in range(x.numblocks[0]):
+        block = sp.csr_matrix(x.blocks[i].compute())
+        if not block.shape[0]:
+            continue
+        target = position[row : row + block.shape[0]]
+        row += block.shape[0]
+        # Group the rows of this block by the output block that receives them.
+        out = np.searchsorted(edges, target, side="right") - 1
+        by_out = np.argsort(out, kind="stable")
+        block, target, out = block[by_out], target[by_out], out[by_out]
+        counts = np.diff(block.indptr)
+        cuts = np.flatnonzero(np.r_[True, out[1:] != out[:-1], True])
+        for a, z in itertools.pairwise(cuts):
+            lo, hi = int(block.indptr[a]), int(block.indptr[z])
+            stem = scratch / str(int(out[a]))
+            # One open for each append keeps one file open at a time.
+            with stem.with_suffix(".rows").open("ab") as fh:
+                rows = np.column_stack([target[a:z], counts[a:z]])
+                rows.astype(np.int64).tofile(fh)
+            with stem.with_suffix(".data").open("ab") as fh:
+                block.data[lo:hi].tofile(fh)
+            with stem.with_suffix(".indices").open("ab") as fh:
+                block.indices[lo:hi].astype(index_dtype).tofile(fh)
+
+
+def _sorted_block(
+    scratch: Path,
+    j: int,
+    first: int,
+    shape: tuple[int, int],
+    dtype: np.dtype[Any],
+    index_dtype: type[np.signedinteger[Any]],
+) -> sp.csr_matrix:
+    """Read output block `j` from its files, in store order, as the second pass.
+
+    `first` is the store position of the first row of the block. Raises
+    `ValueError` when the files do not hold exactly the rows of the block.
+    """
+    stem = scratch / str(j)
+    rows = np.fromfile(stem.with_suffix(".rows"), dtype=np.int64).reshape(-1, 2)
+    by_position = np.argsort(rows[:, 0], kind="stable")
+    if not np.array_equal(rows[by_position, 0], first + np.arange(shape[0])):
+        raise ValueError(f"{stem}.rows does not hold the rows of output block {j}")
+    data = np.fromfile(stem.with_suffix(".data"), dtype=dtype)
+    indices = np.fromfile(stem.with_suffix(".indices"), dtype=index_dtype)
+    indptr = np.r_[0, np.cumsum(rows[:, 1])]
+    return sp.csr_matrix((data, indices, indptr), shape=shape)[by_position]
+
+
+def _sort_cells(
+    adata: anndata.AnnData, order: npt.NDArray[np.intp], scratch: Path
+) -> anndata.AnnData:
+    """`adata` with its cells in `order`, which `cell_order` gives.
+
+    A matrix in memory is sorted in memory. A dask `X` is sorted through files
+    in `scratch`, and the result reads them, so `scratch` must stay until the
+    result is written. The module docstring describes the two passes. `obs`
+    must hold the `nnz` column of `add_obs_stats`, which sizes the output
+    blocks. The other slots are small, and they are sorted in memory.
+    """
+    if np.array_equal(order, np.arange(len(order))):
+        return adata
+    x: Any = adata.X
+    if not isinstance(x, da.Array):
+        return adata[order].copy()
+    obs = cast("pd.DataFrame", adata.obs)
+    if "nnz" not in obs.columns:
+        raise ValueError("obs lacks nnz, which sizes the blocks of the sorted X")
+    position = np.empty(len(order), dtype=np.intp)
+    position[order] = np.arange(len(order))
+    values = obs["nnz"].to_numpy(dtype=np.int64)[order]
+    edges = _block_edges(values, x.numblocks[0], max(x.chunks[0]))
+    n_genes = int(x.shape[1])
+    index_dtype = np.int32 if n_genes <= np.iinfo(np.int32).max else np.int64
+    _spill_rows(x, position, edges, index_dtype, scratch)
+    # dask does not type `from_delayed` and `concatenate`, so the calls go
+    # through Any.
+    lazy: Any = da
+    blocks = [
+        lazy.from_delayed(
+            delayed(_sorted_block)(
+                scratch, j, int(lo), (int(hi - lo), n_genes), x.dtype, index_dtype
+            ),
+            shape=(int(hi - lo), n_genes),
+            dtype=x.dtype,
+            meta=sp.csr_matrix((0, 0), dtype=x.dtype),
+        )
+        for j, (lo, hi) in enumerate(itertools.pairwise(edges))
+    ]
+    # Sort every slot except `X` in memory, then attach the sorted `X`.
+    rest = adata.copy()
+    rest.X = None
+    rest = rest[order].copy()
+    rest.X = lazy.concatenate(blocks, axis=0)
+    return rest
+
+
 def write(
     adata: anndata.AnnData,
     dest: StoreLike,
@@ -955,6 +1170,7 @@ def write(
     summary: SummaryRecord,
     consolidate: bool = True,
     threads: int | None = None,
+    scratch: PathLike | None = None,
 ) -> None:
     """Write an AnnData to a Zarr store at `dest`, then its summary record.
 
@@ -964,11 +1180,19 @@ def write(
     still need it for tolerable remote latency.
 
     `adata.obs` must hold the `dataset_id` column that `build` adds, with the
-    summary record's `dataset_id`, and an `observation_joinid` with no null and
+    summary record's `dataset_id`. The index of `obs` must have the name
+    `OBS_INDEX` and hold the `observation_joinid` of each cell, with no null and
     no repeated value. The pair is the cell key (design 1.6), so every write
     checks it, and no configuration turns the check off. The summary record
     goes into the root group's attributes after anndata finishes, so it is the
     last write.
+
+    The store holds the cells in the order that `cell_order` gives, so `obs`
+    must also hold the `CELL_ORDER` columns. `write` sorts a lazy `X` through
+    local files, and `scratch` is the directory that receives them. The default
+    is the temporary directory of the system. Give a directory with free space
+    of about 1.7 times the size of the source h5ad. `write` deletes the files
+    when it returns.
     The root group opens with its consolidated metadata, and the attribute
     update rewrites the root `zarr.json` with that metadata intact.
 
@@ -991,11 +1215,13 @@ def write(
             f"obs {DATASET_ID_COLUMN} must hold only the summary record's "
             f"{summary['dataset_id']}; `build` adds that column"
         )
-    if "observation_joinid" not in obs.columns:
+    if obs.index.name != OBS_INDEX or OBS_INDEX in obs.columns:
         raise ValueError(
-            "obs lacks observation_joinid, the second half of the cell key"
+            f"the index of obs must be {OBS_INDEX}, the second half of the cell "
+            f"key, and obs must hold no column of that name; `build` sets the index"
         )
-    _require_unique(obs["observation_joinid"], "observation_joinid")
+    _require_unique(obs.index.to_series(), OBS_INDEX)
+    order = cell_order(obs)
     store = as_store(dest)
     # anndata widens the indices of a lazy sparse matrix to int64 before it
     # writes them. With this setting anndata stores `X/indices` in the smallest
@@ -1008,7 +1234,9 @@ def write(
         _WRITE_LOCK,
         _thread_limit(threads),
         anndata.settings.override(write_csr_csc_indices_with_min_possible_dtype=True),
+        tempfile.TemporaryDirectory(dir=scratch, prefix="census2-sort-") as files,
     ):
+        adata = _sort_cells(adata, order, Path(files))
         adata.write_zarr(store, consolidate_metadata=consolidate)
     root = zarr.open_group(store, mode="r+")
     root.update_attributes({SUMMARY_NAMESPACE: {SUMMARY_KEY: dict(summary)}})
@@ -1122,6 +1350,7 @@ def create(
     config: Config | None = None,
     refdata: PathLike | None = None,
     threads: int | None = None,
+    scratch: PathLike | None = None,
 ) -> Result:
     """Build a store from `source` and write it to `dest`. Return the result.
 
@@ -1132,7 +1361,8 @@ def create(
     remote URL, or a zarr Store. `dataset_id` and `dataset_version_id` go into
     the store's summary record. The source stays open across the write, because
     the expression matrix is read lazily. `threads` bounds the write, and the
-    read of `X` in `add_obs_stats`; see `write`.
+    read of `X` in `add_obs_stats`; see `write`. `scratch` is the directory for
+    the local files of the sort; see `write`.
     """
     with _opened(source) as f:
         with _thread_limit(threads):
@@ -1146,5 +1376,12 @@ def create(
         if adata is None:
             return result
         summary = summary_record(result)
-        write(adata, dest, summary=summary, consolidate=consolidate, threads=threads)
+        write(
+            adata,
+            dest,
+            summary=summary,
+            consolidate=consolidate,
+            threads=threads,
+            scratch=scratch,
+        )
     return result

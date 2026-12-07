@@ -94,17 +94,20 @@ reuse one store.
 
 ## obs schema
 
-A store's `obs` holds a fixed set of columns in a fixed order. These are `dataset_id`, the 19 CxG
+A store's `obs` holds a fixed set of columns in a fixed order. These are `dataset_id`, 18 CxG
 columns that Census 1 copies, the `tissue_general` pair, and five statistics of the counts.
 `store_format.OBS_COLUMNS` lists them, each with its `ColType`.
 
-- Each column has a fixed type. `is_primary_data` is `bool`, and `observation_joinid` is plain
-  strings. `nnz` and `n_measured_vars` are `int64`, and `raw_sum`, `raw_mean_nnz`, and
-  `raw_variance_nnz` are `float64`. Every other column is a categorical whose categories are the
-  observed values, sorted, as strings.
+- The index of `obs` is the `observation_joinid` of each cell, as plain strings, and its name is
+  `store_format.OBS_INDEX`. It is the one string array that a store holds for each cell, so `obs`
+  has no `observation_joinid` column. A store holds no source cell name, such as a barcode, and
+  the source h5ad keeps it. `anndata.read_zarr` gives the `observation_joinid` as `obs_names`.
+- Each column has a fixed type. `is_primary_data` is `bool`. `nnz` and `n_measured_vars` are
+  `int64`, and `raw_sum`, `raw_mean_nnz`, and `raw_variance_nnz` are `float64`. Every other column
+  is a categorical whose categories are the observed values, sorted, as strings.
 - No value is null. A source that lacks a column, holds a null, has an `is_primary_data` that is
   not boolean, or has an `observation_joinid` that is not unique fails the build.
-- `dataset_id` and `observation_joinid` are the cell key (design 1.6). `write` checks the key on
+- The `dataset_id` column and the index are the cell key (design 1.6). `write` checks the key on
   every write, and the error names the repeated values. No configuration turns the check off.
 - A store does not yet hold any other source column. The result names each one that it drops,
   in `dropped_obs_columns`.
@@ -121,6 +124,26 @@ columns that Census 1 copies, the `tissue_general` pair, and five statistics of 
   ([expected differences](../census2-sdk/tools/harness/README.md#expected-differences)).
 - Census 1 also holds `soma_joinid`, a corpus-wide number that a store for one dataset cannot
   assign.
+
+## Cell order
+
+A store holds its cells sorted by cell type, then tissue, assay, disease, and donor (design 1.4).
+`CELL_ORDER` names the five `obs` columns of the sort: `cell_type_ontology_term_id`,
+`tissue_ontology_term_id`, `assay_ontology_term_id`, `disease_ontology_term_id`, and `donor_id`.
+The sort compares the values of a column as strings. Cells that are equal in the five columns keep
+their source order. `cell_order(obs)` gives the order.
+
+A query that filters by cell type keeps cells that are adjacent in the store. The SDK thus reads a
+small number of row ranges of `X`. A cell has another position in the store than in the source, and
+it keeps its `observation_joinid`. Compare a store with its source by `observation_joinid`.
+
+`write` sorts the cells, and `build` returns them in source order. `write` sorts `X` through local
+files, so that its memory use follows the block size. The files go into a temporary directory
+under `scratch`, and `write` deletes them when it returns. The default `scratch` is the temporary
+directory of the system.
+
+On three datasets of 0.2 to 9.7 GB, the files took 1.6 to 1.7 times the size of the source h5ad. A
+dataset whose cells are already in order needs no files.
 
 ## Summary record
 
@@ -192,7 +215,7 @@ receipt.
 
 ```python
 census2_dataset_writer.provenance()
-# {'recipe': 'v2', 'slot_policy': 'census', 'zarr_format': 3,
+# {'recipe': 'v3', 'slot_policy': 'census', 'zarr_format': 3,
 #  'census2_dataset_writer_version': ..., 'anndata_version': ...,
 #  'zarr_version': ..., 'cellxgene_ontology_guide_version': ...}
 ```

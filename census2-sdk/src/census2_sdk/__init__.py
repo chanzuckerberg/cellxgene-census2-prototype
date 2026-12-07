@@ -23,6 +23,8 @@ releases among them, the number of catalog rows for the organism, and the number
 stores opened. The cell
 key `(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
 `<dataset_id>_<observation_joinid>`. When no cell matches, `get_anndata` returns None.
+A store holds the `observation_joinid` of each cell as the index of its `obs`
+(`CELL_KEY`), and the SDK reads the cell key from that index.
 
 The stores hold only the counts. `layers=["normalized"]` adds the Census 1
 normalized values in `layers["normalized"]`, calculated on read.
@@ -87,6 +89,11 @@ __all__ = [
 ]
 
 PathLike = str | os.PathLike[str]
+
+# The name of the index of a store's `obs`, which holds the `observation_joinid`
+# of each cell. This is `store_format.OBS_INDEX` of the writer, which the SDK
+# does not import.
+CELL_KEY = "observation_joinid"
 
 
 class SourceConflict(ValueError):
@@ -208,7 +215,8 @@ class Census:
 
         `column_names` names the columns of the result, in that order. From each
         store, the SDK then reads only these columns, the filter columns,
-        `dataset_id`, and `observation_joinid`. A store without a named column
+        `dataset_id`, and the index, which holds the `observation_joinid`. A
+        store without a named column
         raises ValueError. Without `column_names`, the result has the columns that
         all opened stores hold.
 
@@ -431,18 +439,26 @@ def _read_obs(
 
     The index is the cell key, `<dataset_id>_<observation_joinid>`, and it has no
     name. `column_names` names the columns of the frame. Without it, the frame has
-    every column of the store.
+    every column of the store, and then `observation_joinid`.
+
+    A store holds the `observation_joinid` of each cell as the index of `obs`,
+    under the name `CELL_KEY`, and the frame holds it as a column. The index of
+    the store must have that name, and the SDK identifies the cell key by it.
     """
     store_uri = str(row["store_uri"])
     obs_group = group["obs"]
     if not isinstance(obs_group, zarr.Group):
         raise TypeError(f"{store_uri}: obs must be an encoded dataframe")
-    # To read obs faster, the SDK decodes the two per-cell string columns only
-    # where the result needs them. It does not read the index (the source cell
-    # names), because the result replaces the index with the cell key. It reads
-    # the cell key after the filter, for the kept cells only.
-    columns = cast("list[str]", obs_group.attrs["column-order"])
-    key = "observation_joinid"
+    index = obs_group.attrs.get("_index")
+    if index != CELL_KEY:
+        raise ValueError(
+            f"{store_uri}: the index of obs is {index!r}, and the SDK reads the "
+            f"cell key from an index with the name {CELL_KEY}"
+        )
+    # The index is the one string array of a cell. To read obs faster, the SDK
+    # reads it after the filter, and it makes strings for the kept cells only.
+    key = CELL_KEY
+    columns = [*cast("list[str]", obs_group.attrs["column-order"]), key]
     named = columns if column_names is None else list(dict.fromkeys(column_names))
     absent = sorted(set(named) - set(columns))
     if absent:
@@ -461,8 +477,7 @@ def _read_obs(
     _check_dataset_id(obs, dataset_id, store_uri)
     keep = np.flatnonzero(_mask(obs, obs_filter))
     obs = obs.iloc[keep].copy()
-    if key in columns:
-        obs[key] = _read_column_rows(obs_group[key], keep)
+    obs[key] = _read_column_rows(obs_group[key], keep)
     _check_cell_key(obs, store_uri)
     # pandas gives the index the name of the key column. `write_h5ad` refuses an
     # index name that is also a column with other values, so the index has no name.
@@ -624,13 +639,11 @@ def _read_column_rows(node: zarr.Array[Any] | zarr.Group, rows: np.ndarray) -> A
 
 
 def _check_cell_key(obs: pd.DataFrame, store_uri: str) -> None:
-    """Design 1.6: the kept cells' `observation_joinid` is present, non-null, and unique.
+    """Design 1.6: the kept cells' `observation_joinid` is non-null and unique.
 
     The writer checks every cell of the store.
     """
-    if "observation_joinid" not in obs.columns:
-        raise ValueError(f"{store_uri}: obs has no observation_joinid column")
-    joinid = obs["observation_joinid"]
+    joinid = obs[CELL_KEY]
     if bool(joinid.isna().any()) or not joinid.astype(str).is_unique:
         raise ValueError(f"{store_uri}: observation_joinid is null or not unique")
 

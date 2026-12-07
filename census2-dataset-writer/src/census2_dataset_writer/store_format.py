@@ -4,6 +4,7 @@ A store is an AnnData-Zarr group. This module names what Census 2 adds to that
 format, so that the writer and a reader of a store use one definition:
 
 - `DATASET_ID_COLUMN`, the `obs` column that names each cell's dataset.
+- `OBS_INDEX`, the name of the index of a store's `obs`.
 - `OBS_COLUMNS`, the columns of a store's `obs`, in order, each with its
   `ColType`, and `DERIVED_OBS_COLUMNS`, the ones that the writer computes.
 - `MEASURED_COLUMN`, the `var` column of the dataset's assayed genes.
@@ -33,6 +34,12 @@ SUMMARY_VERSION = 1
 # The `obs` column that names each cell's dataset. `build` adds it after
 # harmonization, so a cell keeps its dataset when stores are concatenated.
 DATASET_ID_COLUMN = "dataset_id"
+
+# The name of the index of a store's `obs`. The index holds the
+# `observation_joinid` of each cell, as strings, and it is the one string array
+# that a store holds for each cell. With `DATASET_ID_COLUMN`, it is the cell key
+# (design 1.6). A store holds no source cell name, such as a barcode.
+OBS_INDEX = "observation_joinid"
 
 
 class SummaryRecord(TypedDict):
@@ -112,8 +119,6 @@ class ColType(Enum):
     CATEGORY = "category"
     # NumPy bool.
     BOOL = "bool"
-    # Plain strings, not categorical.
-    STRING = "string"
     # NumPy int64.
     INT64 = "int64"
     # NumPy float64.
@@ -122,9 +127,10 @@ class ColType(Enum):
 
 # The columns of a store's `obs`, in Census 1's order: `dataset_id`, the columns
 # that Census 1 copies from every CxG h5ad, the `tissue_general` pair, and five
-# statistics of the counts. A store holds no other `obs` column yet. Census 1 also
-# writes `soma_joinid`, a corpus-wide number that a store for one dataset cannot
-# assign. No value is null.
+# statistics of the counts. A store holds no other `obs` column yet.
+# `observation_joinid` is the index of `obs` (`OBS_INDEX`), so it is not a
+# column. Census 1 also writes `soma_joinid`, a corpus-wide number that a store
+# for one dataset cannot assign. No value is null.
 OBS_COLUMNS: tuple[tuple[str, ColType], ...] = (
     (DATASET_ID_COLUMN, ColType.CATEGORY),
     ("assay", ColType.CATEGORY),
@@ -137,7 +143,6 @@ OBS_COLUMNS: tuple[tuple[str, ColType], ...] = (
     ("disease_ontology_term_id", ColType.CATEGORY),
     ("donor_id", ColType.CATEGORY),
     ("is_primary_data", ColType.BOOL),
-    ("observation_joinid", ColType.STRING),
     ("self_reported_ethnicity", ColType.CATEGORY),
     ("self_reported_ethnicity_ontology_term_id", ColType.CATEGORY),
     ("sex", ColType.CATEGORY),

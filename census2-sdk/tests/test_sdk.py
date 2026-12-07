@@ -1,7 +1,7 @@
 """Tests for the catalog and the query path. No network, no AWS.
 
 The fixture writes three small stores in the form that the writer produces: the
-counts in `X`, a shared 20-gene reference as `var`, `observation_joinid` in `obs`,
+counts in `X`, a shared 20-gene reference as `var`, `observation_joinid` as the index of `obs`,
 and `dataset_id` first in `obs`. Each store's summary record, in the attributes of its root group, holds the
 dataset's identifiers and `gene_reference_version`. Each store measured a different subset of the
 reference genes, so the others are zero columns.
@@ -79,9 +79,11 @@ def make_store(
             "disease": pd.Categorical(rng.choice(diseases, n_obs)),
             "assay_ontology_term_id": pd.Categorical(["EFO:0009922"] * n_obs),
             "is_primary_data": np.ones(n_obs, dtype=bool),
-            "observation_joinid": pd.array([f"{dataset_id}-{i}" for i in range(n_obs)]),
         },
-        index=[f"cell{i}" for i in range(n_obs)],
+        # The index of a store's `obs` is the cell key, as the writer writes it.
+        index=pd.Index(
+            [f"{dataset_id}-{i}" for i in range(n_obs)], name="observation_joinid"
+        ),
     )
     var = reference_var(var_ids)
     # The writer marks the dataset's assayed genes in var.
@@ -176,6 +178,7 @@ def expected(
                 mask &= series.isin(wanted).to_numpy()
         sub = adata[mask].copy()
         obs = cast("pd.DataFrame", sub.obs).copy()
+        obs["observation_joinid"] = obs.index.to_numpy()
         obs.index = pd.Index(dataset_id + "_" + obs["observation_joinid"].astype(str))
         var = cast("pd.DataFrame", sub.var)
         parts.append(anndata.AnnData(X=X(sub), obs=obs, var=var))
@@ -492,7 +495,7 @@ def test_filter_values_can_be_any_iterable(corpus: dict[str, Path]) -> None:
 def test_obs_index_is_not_read(
     corpus: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The SDK decodes no source cell name, and no key of a dropped cell."""
+    """The SDK decodes no key of a dropped cell."""
     names: list[str] = []
 
     def spy(elem: Any) -> Any:
@@ -1188,6 +1191,46 @@ def test_presence_matrix_refuses_a_store_without_its_measured_genes(
     census = census2_sdk.open_census([tmp_path / "catalog.parquet"])
     with pytest.raises(error, match=f"v-ds-x.zarr: {match}"):
         census.get_presence_matrix("homo_sapiens")
+
+
+# --- the cell key --------------------------------------------------------------
+
+
+def test_the_cell_key_comes_from_the_index_of_obs(corpus: dict[str, Path]) -> None:
+    """Design 1.6: a store holds the key as the index, and a result holds it as a column."""
+    store = zarr.open_group(corpus["prefix"] / "v-ds-a.zarr", mode="r")["obs"]
+    assert isinstance(store, zarr.Group)
+    assert store.attrs["_index"] == census2_sdk.CELL_KEY == "observation_joinid"
+    assert "observation_joinid" not in cast("list[str]", store.attrs["column-order"])
+    stored = anndata.read_zarr(corpus["prefix"] / "v-ds-a.zarr")
+    census = census2_sdk.open_census([corpus["catalog"]])
+
+    result = query(census, {"dataset_id": "ds-a"})
+    assert list(result.obs["observation_joinid"]) == list(stored.obs_names)
+    assert list(result.obs_names) == [f"ds-a_{key}" for key in stored.obs_names]
+    # The key is the last column of a result, after the columns of the store.
+    assert list(result.obs.columns) == [*stored.obs.columns, "observation_joinid"]
+
+    obs = census.get_obs(
+        "homo_sapiens", {"dataset_id": "ds-a"}, column_names=["observation_joinid"]
+    )
+    assert obs is not None
+    assert list(obs.columns) == ["observation_joinid"]
+    assert list(obs["observation_joinid"]) == list(stored.obs_names)
+
+
+def test_a_store_with_another_index_is_refused(tmp_path: Path) -> None:
+    """A store that holds source cell names in the index gives no cell key."""
+    adata = make_store("ds-o", 4, REFERENCE_IDS[:3], ["lung"], ["normal"], 6)
+    obs = cast("pd.DataFrame", adata.obs)
+    obs["observation_joinid"] = obs.index.to_numpy()
+    adata.obs = obs.set_axis([f"cell{i}" for i in range(4)]).rename_axis("barcode")
+    catalog = one_store_catalog(tmp_path, adata, "ds-o")
+    census = census2_sdk.open_census([catalog])
+    with pytest.raises(ValueError, match="the index of obs is 'barcode'"):
+        census.get_anndata("homo_sapiens")
+    with pytest.raises(ValueError, match="the index of obs is 'barcode'"):
+        census.get_obs("homo_sapiens")
 
 
 # --- the index of a result ----------------------------------------------------
