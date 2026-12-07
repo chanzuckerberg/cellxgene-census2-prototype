@@ -38,10 +38,12 @@ process INGEST {
              def cap  = params.max_memory as nextflow.util.MemoryUnit
              want > cap ? cap : want }
 
-    // Room for the staged h5ad, and for the zarr when it is staged locally. The
+    // Room for the staged h5ad, for the local files of the writer's sort, and
+    // for the zarr when it is staged locally. On three datasets, the sort files
+    // took 1.6 to 1.7 times the size of the h5ad. The zarr took 0.4 times. The
     // request rises with the attempt, so a retry after a full disk can succeed.
     disk   { def gib = (meta.filesize as long) / (1024L ** 3)
-             def want = Math.max(8.0d, gib * 2.5d) * task.attempt
+             def want = Math.max(8.0d, gib * 3.5d) * task.attempt
              (want as int).GB }
 
     input:

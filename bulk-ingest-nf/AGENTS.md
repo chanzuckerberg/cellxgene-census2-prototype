@@ -129,6 +129,11 @@ largest peak was 4.0 GiB, on a 16.4 GiB h5ad, and no task used more than 40% of 
 If you tune the request, start from the measured fit for sparse counts: peak is about
 `0.90 GiB + 0.20 * filesize`.
 
+The disk request is `size * 3.5`, with a minimum of 8 GB. A task holds the staged h5ad, the local
+files of the writer's sort, and the store when the workflow publishes it. On three datasets of 0.2
+to 9.7 GB, the sort files took 1.6 to 1.7 times the size of the h5ad. The store took 0.4 times. The
+task gives the writer its working directory for the sort files, so the disk request covers them.
+
 ## Sharp edges: Nextflow
 
 `publishDir` with `mode: 'move'` removes the file from the work directory, so a downstream process

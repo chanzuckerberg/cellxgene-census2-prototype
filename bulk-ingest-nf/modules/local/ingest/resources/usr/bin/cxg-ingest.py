@@ -77,6 +77,9 @@ def ingest(
         config=config,
         refdata=refdata,
         threads=threads,
+        # The writer sorts the cells through local files. They go into the
+        # working directory of the task, which the disk request covers.
+        scratch=os.getcwd(),
     )
 
 
