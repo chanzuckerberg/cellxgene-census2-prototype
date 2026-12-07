@@ -77,6 +77,12 @@ commit that only deletes files starts no mypy hook, and CI checks that commit.
 This policy applies to all project documentation: markdown files, docstrings, and code comments.
 
 - MANDATORY DIRECTIVE: write in the style of ASD-STE100 Simplified Technical English.
+- Say what a thing is, what it does, and what it expects, in that order. This rule has priority when it conflicts with the STE style.
+  - Use the positive form. Write what the code checks or needs. Keep a negative for a real limit that the reader must know.
+  - Name the real object, such as a dataset or a store. A placeholder such as "a row" makes the reader ask which one.
+  - Keep each sentence to one idea. Two short parallel facts can share a sentence.
+  - Write: "Every dataset in the release is expected to carry that version. The SDK checks this when it opens a release, and the release builder checks it when it builds one."
+  - Avoid: "The SDK refuses a release with a row that records no version, and the release builder refuses a catalog with such a row."
 - Assume the reader has a general background in scRNA bioinformatics. Use the domain terms and acronyms without verbose introduction.
 - Disclose complex ideas and designs progressively. The first pass can be simplified, or imperfectly accurate, if it gives a *readable* big picture. Add the necessary details and nuance after it.
 - Keep the whole sentence/section/document readable and coherent when you edit it. The smallest correct edit is not always the best edit to make.
