@@ -117,8 +117,10 @@ The result holds:
   SDK calculates from the counts on read. The SDK does not round them to 15 mantissa bits as
   Census 1 does, so they differ from Census 1 by less than 2^-15 relative.
 - `var`, the pinned gene reference for the organism (GENCODE v48 for human, 78,894 rows)
-- `obs`, the columns that all selected stores hold, which include `dataset_id` and
-  `observation_joinid`
+- `obs`, the columns that all selected stores hold, which include `dataset_id`, and then
+  `observation_joinid`. A store holds the `observation_joinid` of each cell as the index of its
+  `obs`, and the SDK reads the cell key from that index. A store with another index raises
+  `ValueError`.
 - `obs_names`, `<dataset_id>_<observation_joinid>`. The index has no name, so `write_h5ad` and
   `write_zarr` accept the result.
 - `uns["census2"]`, the sources, the releases among them, the count of catalog rows for the
@@ -140,7 +142,8 @@ the `obs` of the result of `get_anndata` for the same filter, and the SDK applie
 When no cell matches, `get_obs` returns None.
 
 `column_names` names the columns of the result, in that order. From each store, the SDK then reads
-only these columns, the filter columns, `dataset_id`, and `observation_joinid`. A store without a
+only these columns, the filter columns, `dataset_id`, and the index, which holds the
+`observation_joinid`. A store without a
 named column raises `ValueError`.
 
 ## Read `var`

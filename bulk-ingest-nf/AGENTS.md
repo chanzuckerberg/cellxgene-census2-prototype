@@ -63,8 +63,9 @@ script's uv header therefore bounds Python below 3.14. Without the bound, uv sel
 a source build, which fails.
 
 `census2_dataset_writer.project_obs` projects `obs` onto `census2_dataset_writer.OBS_COLUMNS`. The
-schema holds `dataset_id`, the 19 CxG columns that Census 1 copies, the `tissue_general` pair, and
-five statistics of the counts. Each column has a fixed type. `add_tissue_general` and
+schema holds `dataset_id`, 18 CxG columns that Census 1 copies, the `tissue_general` pair, and
+five statistics of the counts. Each column has a fixed type. The source `observation_joinid`
+becomes the index of `obs`, and the store holds no source cell name. `add_tissue_general` and
 `add_obs_stats` compute the derived columns. Every other source column goes. The receipt names them
 in `dropped_obs_columns`, and the run report counts the datasets that drop any, which is most of
 them. The round-trip check requires exactly the schema's columns, in order, each of its type. The
@@ -76,9 +77,11 @@ kept source features.
 `census2_dataset_writer.cell_mask` applies the Census 1 cell filters (tissue type, assay, primary
 data on a spatial assay), and the store keeps only the cells that pass. The receipt counts the cells
 that each filter drops in `dropped_cells`, and the run report totals them. The round-trip check
-finds each cell of the store in the source by its `observation_joinid`. Each cell must keep its
-source index, and the number dropped must equal the receipt's total. The check does not apply the
-filters itself. On Census 1 LTS `2025-11-08`, the filters drop
+finds each store cell in the source by its `observation_joinid`. That value is the index of the
+store's `obs` and a column of the source `obs`. The number dropped must equal the receipt's total,
+and the check does not apply the filters itself. The `observation_joinid` is the only link from a
+store cell to its source cell, because a store holds no source cell name, such as a barcode. On
+Census 1 LTS `2025-11-08`, the filters drop
 32,069 cells from 6 of 1,258 datasets. Each of the 6 stores then holds the Census 1 cell count.
 
 A breadcrumb for when the projection carries more columns, for example the perturbation fields that

@@ -120,8 +120,8 @@ adjacent in the store. The SDK then reads a small number of row ranges of `X`.
 
 `write` applies the order, so `build` returns the cells in source order. A
 cell has another position in the store than in the source, and it keeps its
-obs index and its `observation_joinid`. Compare a store with its source by
-`observation_joinid`.
+`observation_joinid`, which is the index of `obs`. Compare a store with its
+source by `observation_joinid`.
 
 Receipt
 -------
@@ -211,6 +211,7 @@ from .store_format import DERIVED_OBS_COLUMNS as DERIVED_OBS_COLUMNS
 from .store_format import GENE_NNZ_VERSION as GENE_NNZ_VERSION
 from .store_format import MEASURED_COLUMN as MEASURED_COLUMN
 from .store_format import OBS_COLUMNS as OBS_COLUMNS
+from .store_format import OBS_INDEX as OBS_INDEX
 from .store_format import SUMMARY_KEY as SUMMARY_KEY
 from .store_format import SUMMARY_NAMESPACE as SUMMARY_NAMESPACE
 from .store_format import SUMMARY_VERSION as SUMMARY_VERSION
@@ -276,7 +277,8 @@ BLOCK_BYTES = 64 * 1024**2
 # on it: a store's location is its dataset version alone. v2 adds the fixed `obs`
 # schema, the Census 1 cell filters, `tissue_general`, the count statistics, the
 # `measured` column of `var`, and `X/indices` in the smallest unsigned integer
-# type that holds the gene count. v3 sorts the cells of a store by `CELL_ORDER`.
+# type that holds the gene count. v3 sorts the cells of a store by `CELL_ORDER`
+# and makes the `observation_joinid` the index of `obs`, in place of a column.
 RECIPE = "v3"
 
 # The `obs` columns that give the order of the cells in a store, the most
@@ -567,10 +569,15 @@ def project_obs(
     that the CxG schema requires in every dataset, plus columns that it adds.
     This step copies the CxG columns, every column of `OBS_COLUMNS` except
     `DERIVED_OBS_COLUMNS`, in schema order, and gives each one its type: a
-    categorical with the sorted observed values as string categories, NumPy
-    `bool` for `is_primary_data`, and plain strings for `observation_joinid`.
-    The source index stays. Every other source column goes: the result reports
-    them in `dropped_obs_columns`.
+    categorical with the sorted observed values as string categories, and
+    NumPy `bool` for `is_primary_data`.
+
+    The source `observation_joinid` becomes the index of `obs`, as plain
+    strings, under the name `OBS_INDEX`. It is thus the one string array that a
+    store holds for each cell, and `obs` has no column of that name. The source
+    index, which holds the cell names of the dataset such as barcodes, goes.
+    Every other source column goes also, and the result reports those columns
+    in `dropped_obs_columns`.
 
     It raises `ValueError` when the source lacks a schema column, when a column
     holds a null, when `is_primary_data` is not boolean, or when
@@ -591,15 +598,19 @@ def project_obs(
         for name, col_type in OBS_COLUMNS
         if name not in DERIVED_OBS_COLUMNS
     ]
-    missing = [name for name, _ in columns if name not in obs.columns]
+    names = [*(name for name, _ in columns), OBS_INDEX]
+    missing = [name for name in names if name not in obs.columns]
     if missing:
         raise ValueError(f"the source obs lacks the schema columns {missing}")
+    _require_unique(obs[OBS_INDEX], OBS_INDEX)
+    keys = obs[OBS_INDEX].astype(str).to_numpy(dtype=object)
+    # Each column goes in as an array, because a Series aligns on the source index.
     adata.obs = pd.DataFrame(
         {
-            name: _project_obs_column(obs[name], name, col_type)
+            name: _project_obs_column(obs[name], name, col_type).array
             for name, col_type in columns
         },
-        index=obs.index,
+        index=pd.Index(keys, name=OBS_INDEX),
     )
     return adata
 
@@ -626,12 +637,6 @@ def _project_obs_column(column: pd.Series, name: str, col_type: ColType) -> pd.S
         if str(column.dtype) == "boolean":
             return column.astype(bool)
         raise ValueError(f"obs {name} is {column.dtype}, not boolean")
-    if col_type is ColType.STRING:
-        values = pd.Series(
-            column.astype(str).to_numpy(dtype=object), index=column.index
-        )
-        _require_unique(values, name)
-        return values
     if col_type is ColType.INT64 or col_type is ColType.FLOAT64:
         return column.astype(col_type.value)
     assert_never(col_type)
@@ -937,7 +942,8 @@ def build(
     counts_var = adata.raw.var if adata.raw is not None else adata.var
     features = [str(i) for i in counts_var.index]
     adata = harmonize(adata, config, refdata)
-    kept = set(adata.obs.columns)
+    # The source `observation_joinid` column is the index of the store's `obs`.
+    kept = {*adata.obs.columns, OBS_INDEX}
     stored = set(adata.var.index.astype(str))
     add_dataset_id(adata, dataset_id)
     # harmonize projects onto the reference that `gene_references` names for
@@ -1174,7 +1180,8 @@ def write(
     still need it for tolerable remote latency.
 
     `adata.obs` must hold the `dataset_id` column that `build` adds, with the
-    summary record's `dataset_id`, and an `observation_joinid` with no null and
+    summary record's `dataset_id`. The index of `obs` must have the name
+    `OBS_INDEX` and hold the `observation_joinid` of each cell, with no null and
     no repeated value. The pair is the cell key (design 1.6), so every write
     checks it, and no configuration turns the check off. The summary record
     goes into the root group's attributes after anndata finishes, so it is the
@@ -1208,11 +1215,12 @@ def write(
             f"obs {DATASET_ID_COLUMN} must hold only the summary record's "
             f"{summary['dataset_id']}; `build` adds that column"
         )
-    if "observation_joinid" not in obs.columns:
+    if obs.index.name != OBS_INDEX or OBS_INDEX in obs.columns:
         raise ValueError(
-            "obs lacks observation_joinid, the second half of the cell key"
+            f"the index of obs must be {OBS_INDEX}, the second half of the cell "
+            f"key, and obs must hold no column of that name; `build` sets the index"
         )
-    _require_unique(obs["observation_joinid"], "observation_joinid")
+    _require_unique(obs.index.to_series(), OBS_INDEX)
     order = cell_order(obs)
     store = as_store(dest)
     # anndata widens the indices of a lazy sparse matrix to int64 before it

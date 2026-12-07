@@ -369,7 +369,8 @@ def stores(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
 def _lung_obs(stores: pathlib.Path) -> pd.DataFrame:
     """The lung cells of the `LUNG` stores, as the Census 1 side of `OBS_QUERY`."""
     frames = [ad.read_zarr(stores / "out" / f"v-{d}.zarr").obs for d in LUNG]
-    obs = pd.concat(cast("list[pd.DataFrame]", frames))
+    # The index of a store's `obs` is the `observation_joinid`.
+    obs = pd.concat(cast("list[pd.DataFrame]", frames)).reset_index()
     columns = ["dataset_id", "observation_joinid", *OBS_QUERY.obs_columns]
     return obs.loc[obs["tissue"].astype(str) == "lung", columns]
 

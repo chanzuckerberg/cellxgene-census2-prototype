@@ -113,11 +113,8 @@ def obs_column_problem(
         categories = sorted(set(want.astype(str)))
         if not categorical or list(got.cat.categories) != categories:
             return "not a categorical of the sorted distinct values"
-    elif col_type is census2_dataset_writer.ColType.BOOL:
-        if got.dtype != bool:
-            return f"dtype {got.dtype}, not bool"
-    elif categorical:
-        return "categorical, not plain strings"
+    elif col_type is census2_dataset_writer.ColType.BOOL and got.dtype != bool:
+        return f"dtype {got.dtype}, not bool"
     as_type = bool if col_type is census2_dataset_writer.ColType.BOOL else str
     if not np.array_equal(want.astype(as_type), got.astype(as_type)):
         return "values differ"
@@ -208,11 +205,19 @@ def check(
     `summary` is the summary record that the store must hold.
 
     The store holds the source cells that the cell filters keep, in cell
-    order (design 1.4). The check finds each cell of the store in the source by
-    its `observation_joinid`, and it compares every per-cell value by that key.
-    Each cell must keep its obs index, and the number of cells dropped must be
-    the total of `dropped_cells`. The check does not repeat the filters, and so
-    it does not show that the right cells were dropped.
+    order (design 1.4). The index of the store's `obs` must be the
+    `observation_joinid` of each cell. The `obs` group must hold one array for
+    the index and one for each column.
+
+    The check finds each cell of the store in the source by the
+    `observation_joinid` column of the source `obs`. It compares every per-cell
+    value by that key. The number of cells dropped must be the total of
+    `dropped_cells`. The check does not repeat the filters, and so it does not
+    show that the right cells were dropped.
+
+    A store holds no source cell name, such as a barcode, so the check cannot
+    compare one. The `observation_joinid` is the only link from a cell of the
+    store to its source cell.
 
     The cells must be sorted by the `CELL_ORDER` columns as strings. Cells that
     are equal in the five columns must be in source order. The check sorts the
@@ -287,20 +292,23 @@ def check(
         schema = census2_dataset_writer.OBS_COLUMNS
         # The store holds the cells in cell order, so find each one in the
         # source by its cell key. Nothing can be compared without that.
-        key = "observation_joinid"
+        key = census2_dataset_writer.OBS_INDEX
         source_keys = pd.Index(a[key].astype(str))
-        if key not in b.columns or not source_keys.is_unique:
-            fail("obs", f"{key} is absent from the store or repeats in the source")
+        if b.index.name != key or not source_keys.is_unique:
+            fail("obs", f"{key} is not the store's index or repeats in the source")
             return result
+        # The index is the one string array of a cell. Any other array beyond
+        # the schema's columns, such as the source cell names, is an error.
+        arrays = {key, *(name for name, _ in schema)}
+        if set(zroot["obs"].keys()) != arrays:
+            fail("obs", f"holds {sorted(zroot['obs'].keys())}, not {sorted(arrays)}")
         # The source position of each cell of the store.
-        source_pos = source_keys.get_indexer(pd.Index(b[key].astype(str)))
+        source_pos = source_keys.get_indexer(pd.Index(b.index.astype(str)))
         if (source_pos < 0).any() or len(set(source_pos)) != len(source_pos):
             fail("obs", f"{key} does not name one source cell for each store cell")
             return result
         keep = np.zeros(len(a), dtype=bool)
         keep[source_pos] = True
-        if not a.index[source_pos].equals(b.index):
-            fail("obs", "a cell does not keep its source index")
         order_columns = list(census2_dataset_writer.CELL_ORDER)
         if set(order_columns) <= set(a.columns):
             kept_obs = a.loc[keep, order_columns].astype(str).reset_index(drop=True)
@@ -409,7 +417,7 @@ def check(
                     != np.concatenate(want_digests)[source_row]
                 )
                 if differ.any():
-                    cells = ", ".join(b[key].astype(str)[differ][:5])
+                    cells = ", ".join(b.index.astype(str)[differ][:5])
                     fail(
                         "X",
                         f"values differ in {int(differ.sum())} cells, such as {cells}",
