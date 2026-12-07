@@ -4,15 +4,32 @@ These tests build each filter by hand from `nw.col`, and they use no part of the
 typed layer. Each capability of the core works for such a filter.
 """
 
+import random
+from pathlib import Path
 from typing import Any, cast
 
 import narwhals as nw
 import numpy as np
+import pandas as pd
 import pyarrow as pa  # type: ignore[import-untyped]  # pyarrow has no types
 import pytest
+import zarr
+from anndata.io import read_elem
+from test_sdk import (
+    STORES,
+    corpus,
+    log_reads,
+    make_store,
+    member,
+    one_store_catalog,
+    read_arrays,
+)
 
-from census2_sdk import filter_expr, value_sets
+import census2_sdk
+from census2_sdk import filter_expr, obs_read, value_sets
 from census2_sdk.filter_expr import UNKNOWN, Analysis, analyze
+
+__all__ = ["corpus"]  # the fixture of test_sdk
 
 # --- the plan of a filter ----------------------------------------------------------
 
@@ -231,3 +248,253 @@ def test_an_empty_value_set() -> None:
     assert value_sets.value_set({**row, "n_obs": 0}, "tissue") == []
     assert value_sets.value_set(row, "dataset_id") == ["d"]
     assert value_sets.value_set(row, "nnz") is None
+
+
+# --- filters over the test stores ----------------------------------------------------
+
+
+def store_obs(corpus: dict[str, Path]) -> dict[str, pd.DataFrame]:
+    """The whole `obs` of each test store, as anndata reads it."""
+    frames = {}
+    for dataset_id in STORES:
+        group = zarr.open_group(corpus["prefix"] / f"v-{dataset_id}.zarr", mode="r")
+        frames[dataset_id] = cast("pd.DataFrame", read_elem(cast("Any", group["obs"])))
+    return frames
+
+
+def scan(frames: dict[str, pd.DataFrame], expr: nw.Expr) -> set[str]:
+    """The cell keys that `expr` selects in each whole `obs`, by Narwhals on pandas.
+
+    This applies the same expression to the same cells with another backend, and
+    without the catalog or the reads of the SDK. The test stores hold no null, so
+    the null rules of pandas do not apply.
+    """
+    keys: set[str] = set()
+    for dataset_id, obs in frames.items():
+        kept = nw.from_native(obs, eager_only=True).filter(expr)
+        keys |= {f"{dataset_id}_{j}" for j in kept["observation_joinid"].to_list()}
+    return keys
+
+
+def selected(census: census2_sdk.Census, expr: nw.Expr | None) -> set[str]:
+    result = census.get_anndata("homo_sapiens", expr)
+    return set() if result is None else set(result.obs_names)
+
+
+def candidates(census: census2_sdk.Census, expr: nw.Expr) -> pd.DataFrame:
+    """The catalog rows that the catalog test keeps for `expr`, with `whole`."""
+    return census._candidates("homo_sapiens", expr, analyze(expr))
+
+
+# Eight terms. The last two are on `observation_joinid`, which has no value set,
+# so the catalog does not know them.
+TERMS = [
+    nw.col("tissue") == "lung",
+    nw.col("tissue").is_in(["liver", "kidney"]),
+    nw.col("tissue").str.starts_with("li"),
+    member("disease", "flu"),
+    nw.col("is_primary_data"),
+    nw.col("dataset_id") == "ds-b",
+    nw.col("observation_joinid").is_in(["ds-a-1", "ds-b-2", "ds-c-3"]),
+    nw.col("observation_joinid") != "ds-b-4",
+]
+
+
+def random_filter(rng: random.Random, terms: list[nw.Expr]) -> nw.Expr:
+    """One to four terms, joined by `&` or `|`, each term perhaps negated."""
+    expr = rng.choice(terms)
+    for _ in range(rng.randint(0, 3)):
+        other = rng.choice(terms)
+        if rng.random() < 0.3:
+            other = ~other
+        expr = expr & other if rng.random() < 0.5 else expr | other
+    return ~expr if rng.random() < 0.3 else expr
+
+
+def test_random_filters_equal_a_scan_of_every_store(corpus: dict[str, Path]) -> None:
+    """Through the catalog and the reads, each filter selects the cells of the scan.
+
+    A wrong exclusion drops cells, and a wrong whole verdict adds cells, so either
+    shows here.
+    """
+    census = census2_sdk.open_census([corpus["catalog"]])
+    frames = store_obs(corpus)
+    rng = random.Random(1)
+    for _ in range(40):
+        expr = random_filter(rng, TERMS)
+        assert selected(census, expr) == scan(frames, expr), expr
+
+
+def test_count_cells_equals_the_n_obs_of_get_anndata(corpus: dict[str, Path]) -> None:
+    """The counted columns take any expression, and the count is exact."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    counted = TERMS[:6] + [nw.col("assay_ontology_term_id") == "EFO:0009922"]
+    rng = random.Random(2)
+    for _ in range(25):
+        expr = random_filter(rng, counted)
+        n = census.count_cells("homo_sapiens", expr)
+        assert n == len(selected(census, expr)), expr
+
+
+def test_the_value_sets_of_the_stores_prune_or_and_not(
+    corpus: dict[str, Path],
+) -> None:
+    census = census2_sdk.open_census([corpus["catalog"]])
+
+    def ids(expr: nw.Expr) -> list[str]:
+        return list(candidates(census, expr)["dataset_id"])
+
+    kidney = nw.col("tissue") == "kidney"
+    assert ids(kidney | member("disease", "flu")) == ["ds-b", "ds-c"]
+    assert ids(~nw.col("tissue").is_in(["lung", "liver"])) == ["ds-c"]
+    assert ids(member("disease", "normal") & member("disease", "flu")) == ["ds-b"]
+    joinid = nw.col("observation_joinid") == "ds-a-1"  # unknown in the catalog
+    assert ids(joinid & kidney) == ["ds-c"]
+    rows = candidates(census, kidney | joinid)
+    assert len(rows) == 3  # null | false is null, so each row stays
+    # True for every combination of ds-c, but a column is unknown: not whole.
+    assert not rows["whole"].any()
+
+
+def test_whole_stores_read_no_filter_column(
+    corpus: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store where the catalog proves every cell selected reads no filter column."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    lung_or_liver = nw.col("tissue").is_in(["lung", "liver"])
+    rows = candidates(census, lung_or_liver)
+    assert dict(zip(rows["dataset_id"], rows["whole"], strict=True)) == {
+        "ds-a": True,
+        "ds-b": True,
+    }
+    keys = log_reads(monkeypatch)
+    obs = census.get_obs("homo_sapiens", lung_or_liver, column_names=["dataset_id"])
+    assert obs is not None and len(obs) == 30 + 25
+    assert not [k for k in read_arrays(keys) if k.startswith("obs/tissue")]
+    result = census.get_anndata("homo_sapiens", lung_or_liver)
+    assert result is not None and result.uns["census2"]["stores_whole"] == 2
+    # A store is never whole for a column without a value set. The catalog's
+    # is_primary_data summary is a value set: every cell of the test stores is
+    # primary.
+    some = nw.col("observation_joinid") != "x"
+    assert not candidates(census, lung_or_liver & some)["whole"].any()
+    primary = lung_or_liver & nw.col("is_primary_data")
+    assert candidates(census, primary)["whole"].all()
+    assert candidates(census, ~nw.col("is_primary_data")).empty
+
+
+def test_a_store_that_selects_no_cell_reads_nothing_more(
+    corpus: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    census = census2_sdk.open_census([corpus["catalog"]])
+    read: list[str] = []
+    original = obs_read.read_columns
+
+    def spy(group: Any, names: Any, listed: Any) -> Any:
+        read.extend(names)
+        return original(group, names, listed)
+
+    monkeypatch.setattr(obs_read, "read_columns", spy)
+    keys = log_reads(monkeypatch)
+    # The catalog keeps the two lung stores, and no cell holds the key "none".
+    expr = (nw.col("tissue") == "lung") & (nw.col("observation_joinid") == "none")
+    assert census.get_anndata("homo_sapiens", expr) is None
+    assert sorted(read) == ["observation_joinid"] * 2 + ["tissue"] * 2
+    assert not [k for k in read_arrays(keys) if not k.startswith("obs/")]
+
+
+def test_categories_are_the_labels_in_use(corpus: dict[str, Path]) -> None:
+    census = census2_sdk.open_census([corpus["catalog"]])
+    result = census.get_anndata("homo_sapiens", nw.col("tissue") == "lung")
+    assert result is not None
+    assert list(result.obs["tissue"].cat.categories) == ["lung"]
+    assert list(result.obs["dataset_id"].cat.categories) == ["ds-a", "ds-b"]
+
+
+def test_text_columns_are_decoded_in_the_stores(corpus: dict[str, Path]) -> None:
+    """A string operation reads a categorical column of a store as its strings."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    starts = nw.col("tissue").str.starts_with("li")
+    rows = candidates(census, starts)
+    assert list(rows["dataset_id"]) == ["ds-a"] and not rows["whole"].any()
+    assert selected(census, starts) == scan(store_obs(corpus), starts)
+
+
+def test_nulls_in_a_store_follow_three_valued_logic(tmp_path: Path) -> None:
+    """A null tissue matches neither `== "lung"` nor its negation."""
+    adata = make_store(
+        "ds-n", 12, ["ENSG00000000000"], ["lung", "liver"], ["normal"], 3
+    )
+    tissue = adata.obs["tissue"].astype(object)
+    tissue.iloc[:3] = None
+    adata.obs["tissue"] = pd.Categorical(tissue)
+    census = census2_sdk.open_census([one_store_catalog(tmp_path, adata, "ds-n")])
+    lung = nw.col("tissue") == "lung"
+    # The joinid term keeps the store from being whole, so the store evaluates.
+    some = nw.col("observation_joinid") != "x"
+    cells = {f"ds-n_ds-n-{i}": t for i, t in enumerate(tissue)}
+    for expr, want in [
+        (lung, {"lung"}),
+        (~lung, {"liver"}),
+        (lung | ~lung, {"lung", "liver"}),
+        (~(lung | ~lung), set()),
+    ]:
+        got = selected(census, expr & some)
+        assert got == {k for k, t in cells.items() if t in want}, expr
+    # is_null gives a definite answer for a null, so it selects the null cells.
+    assert selected(census, nw.col("tissue").is_null()) == {
+        k for k, t in cells.items() if t is None
+    }
+
+
+@pytest.mark.parametrize(
+    ("expr", "every_column"),
+    [
+        ((nw.col("tissue") == "lung") & (nw.len() > 0), True),
+        (~nw.col("tissue").is_null() & (nw.col("tissue") == "lung"), False),
+        (
+            nw.col("is_primary_data").fill_null(False) & (nw.col("tissue") == "lung"),
+            False,
+        ),
+    ],
+    ids=["unknown node kind", "is_null", "fill_null"],
+)
+def test_the_fail_safe_paths_give_the_same_cells(
+    corpus: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    expr: nw.Expr,
+    every_column: bool,
+) -> None:
+    """A filter that the plan cannot fully read skips the catalog test.
+
+    An unknown node kind also reads every obs column. The cells stay the same.
+    """
+    census = census2_sdk.open_census([corpus["catalog"]])
+    rows = candidates(census, expr)
+    assert len(rows) == 3 and not rows["whole"].any()
+    read: list[str] = []
+    original = obs_read.read_columns
+
+    def spy(group: Any, names: Any, listed: Any) -> Any:
+        read.extend(names)
+        return original(group, names, listed)
+
+    monkeypatch.setattr(obs_read, "read_columns", spy)
+    obs = census.get_obs("homo_sapiens", expr, column_names=["dataset_id"])
+    assert obs is not None
+    lung = census.get_obs(
+        "homo_sapiens", nw.col("tissue") == "lung", column_names=["dataset_id"]
+    )
+    assert lung is not None
+    pd.testing.assert_frame_equal(obs, lung)
+    assert ("disease" in read) == every_column
+
+
+def test_a_missing_filter_column_raises_in_each_call(corpus: dict[str, Path]) -> None:
+    census = census2_sdk.open_census([corpus["catalog"]])
+    donor = nw.col("donor_id") == "d1"
+    for call in (census.get_anndata, census.get_obs):
+        with pytest.raises(ValueError, match=r"obs has no column \['donor_id'\]"):
+            call("homo_sapiens", donor)
+    with pytest.raises(ValueError, match="the catalog counts no"):
+        census.count_cells("homo_sapiens", donor)

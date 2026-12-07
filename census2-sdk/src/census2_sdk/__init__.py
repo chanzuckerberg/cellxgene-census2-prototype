@@ -359,10 +359,12 @@ class Census:
             zip(scoped["dataset_version_id"], scoped["dataset_id"], strict=True)
         )
         names = sorted(analysis.columns - {"dataset_id"})
-        entries = pa.Table.from_pandas(rows[names], preserve_index=False)
-        entries = entries.append_column(
-            "dataset_id",
-            pa.array(rows["dataset_version_id"].map(dataset_ids), type=pa.string()),
+        dataset_id = rows["dataset_version_id"].map(dataset_ids)
+        entries = pa.table(
+            {
+                "dataset_id": pa.array(dataset_id, type=pa.string()),
+                **{name: pa.array(rows[name]) for name in names},
+            }
         )
         values, _ = filter_expr.evaluate(entries, expr, analysis)
         return int(n_cells[values].sum())
