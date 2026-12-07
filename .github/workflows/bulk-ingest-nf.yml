@@ -13,11 +13,19 @@ on:
       - "bulk-ingest-nf/**"
       - "census2-dataset-writer/**"
       - ".github/workflows/bulk-ingest-nf.yml"
+      # The lint job reads the rule and the version range of this file, through
+      # ruff.sh.
+      - "ruff.toml"
+      - "ruff.sh"
   pull_request:
     paths:
       - "bulk-ingest-nf/**"
       - "census2-dataset-writer/**"
       - ".github/workflows/bulk-ingest-nf.yml"
+      # The lint job reads the rule and the version range of this file, through
+      # ruff.sh.
+      - "ruff.toml"
+      - "ruff.sh"
 
 permissions:
   contents: read
@@ -34,13 +42,13 @@ jobs:
       - uses: actions/checkout@v4
 
       # From the repository root, so one invocation covers both trees. The
-      # directive is `pipx run ruff`, unpinned, so this runs what a committer
-      # runs. See the root AGENTS.md, "Python style".
+      # version range is the one that a committer runs. See the root AGENTS.md,
+      # "Python style".
       - name: Lint
-        run: pipx run ruff check .
+        run: ./ruff.sh check .
 
       - name: Check formatting
-        run: pipx run ruff format --check .
+        run: ./ruff.sh format --check .
 
   package:
     name: census2-dataset-writer

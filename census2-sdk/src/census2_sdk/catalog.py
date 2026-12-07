@@ -221,7 +221,7 @@ def load_counts(source: Source) -> pd.DataFrame:
     return counts.reset_index(drop=True)
 
 
-def unrecorded(value: Any) -> bool:
+def unrecorded(value: Any) -> bool:  # noqa: ANN401  # a row entry is a list, an array, None, or a scalar null
     """True when a row records no value: the column is absent, None, or a scalar null.
 
     A value set (a list or an array) is recorded even when it is empty. A catalog

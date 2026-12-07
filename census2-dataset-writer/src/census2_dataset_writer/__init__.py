@@ -675,7 +675,7 @@ def project_genes(
 _ROW_STATS = ("raw_sum", "nnz", "raw_mean_nnz", "raw_variance_nnz")
 
 
-def _row_stats(block: Any) -> npt.NDArray[np.float64]:
+def _row_stats(block: Any) -> npt.NDArray[np.float64]:  # noqa: ANN401  # a dask block: sparse or dense
     """The Census 1 statistics of each row of one block, in `_ROW_STATS` order."""
     x = sp.csr_matrix(block, copy=True)
     # As in Census 1, merge duplicates (this sorts each row), then drop zeros.
