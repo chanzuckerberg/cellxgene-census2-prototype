@@ -120,6 +120,7 @@ def test_every_shape_runs_and_counts(stores: Path, shape: str, workers: int) -> 
     assert (record["stores_opened"], record["cells"]) == expected
     assert record["requests"] > 0
     assert record["mb_payload"] > 0
+    assert record["cpu_seconds"] >= 0
 
 
 @pytest.mark.parametrize("mode", ["anndata", "keys"])
@@ -135,6 +136,7 @@ def test_a_named_query_gives_the_same_cells_with_the_plan_off(
     )
     monkeypatch.setitem(filters.QUERIES, "t_cells", query)
     run.COUNTER.requests = run.COUNTER.nbytes = 0
+    run.COUNTER.stores.clear()
     record = run.run(str(stores / "catalog.parquet"), "query", 1, None, "t_cells", plan)
     assert record["status"] == "ok" and record["plan"] == ("on" if plan else "off")
     keys = [f"ds-{k}_j{i}" for k, n in enumerate((30, 20)) for i in range(n)]
@@ -142,6 +144,32 @@ def test_a_named_query_gives_the_same_cells_with_the_plan_off(
     assert record["keys_sha256"] == run.keys_digest(keys)
     assert record["stores_whole"] == (2 if plan else 0)
     assert filter_expr.analyze is not run.unknown_plan  # restored after the run
+
+
+def test_the_mode_option_replaces_the_mode_of_the_query(
+    stores: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    query = filters.Query("t_cells", lambda o: o.cell_type == "T cell")
+    monkeypatch.setitem(filters.QUERIES, "t_cells", query)
+    catalog = str(stores / "catalog.parquet")
+    records = [
+        run.run(catalog, "query", 1, None, "t_cells", mode=mode)
+        for mode in (None, "keys")
+    ]
+    assert [r["mode"] for r in records] == ["anndata", "keys"]
+    assert records[0]["keys_sha256"] == records[1]["keys_sha256"]
+
+
+def test_the_mapping_api_needs_a_mapping_and_the_plan(
+    stores: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog = str(stores / "catalog.parquet")
+    query = filters.Query("t_cells", lambda o: o.cell_type == "T cell")
+    monkeypatch.setitem(filters.QUERIES, "t_cells", query)
+    with pytest.raises(ValueError, match="needs a mapping"):
+        run.run(catalog, "query", 1, None, "t_cells", api="mapping")
+    with pytest.raises(ValueError, match="needs a mapping"):
+        run.run(catalog, "query", 1, None, "liver", plan=False, api="mapping")
 
 
 def test_every_named_query_builds_a_plain_expression() -> None:
