@@ -26,7 +26,7 @@ key `(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
 
 When no cell matches, `get_anndata` returns an AnnData with zero rows, and `get_obs`
 returns a DataFrame with zero rows. Both have the `obs` columns with their types. The
-AnnData also has the `var` of `get_var` and `uns["census2"]`.
+AnnData also has `var` and `uns["census2"]`.
 
 The stores hold only the counts. `layers=["normalized"]` adds the Census 1
 normalized values in `layers["normalized"]`, calculated on read.
@@ -156,8 +156,8 @@ class Census:
         """Return the selected cells of `organism` as one AnnData.
 
         When no cell matches, the result has zero rows. It has the `obs` columns,
-        the `var` of `get_var`, each layer of `layers`, and `uns["census2"]`. If
-        the SDK opened stores, `obs` has the columns that all of them hold. If the
+        `var`, each layer of `layers`, and `uns["census2"]`. If the SDK opened
+        stores, `obs` has the columns that all of them hold. If the
         catalog excluded every store, `obs` has the columns of the store format,
         which `store_format.OBS_COLUMNS` lists. `var` then comes from a call to
         `get_var`.
@@ -218,7 +218,8 @@ class Census:
             if kept is None:
                 return part
             # The other genes of this store leave memory before the concatenation.
-            # A new AnnData keeps `obs` as read, and a copy of a view changes it.
+            # A new AnnData keeps `obs` as read. A copy of a view changes the
+            # dtype of the categories in `obs`.
             return anndata.AnnData(
                 X=cast("sp.csr_matrix", part.X)[:, kept],
                 obs=cast("pd.DataFrame", part.obs),
@@ -314,9 +315,9 @@ class Census:
     def get_var(self, organism: str) -> pd.DataFrame:
         """Return the `var` of `organism`: the pinned gene reference, as the stores hold it.
 
-        The frame is the `var` of a `get_anndata` result. Every store of one organism
-        holds the same reference (design 1.5), so the SDK reads the `var` of one
-        store. The frame leaves out the `measured` column, which describes one dataset.
+        The frame is the `var` of a `get_anndata` result without `var_ids`. Every
+        store of one organism holds the same reference (design 1.5), so the SDK
+        reads the `var` of one store. The frame leaves out the `measured` column, which describes one dataset.
 
         Every catalog row of the organism must record the gene reference version
         that the SDK pins. Sources that hold no store of the organism raise
@@ -745,10 +746,11 @@ def _gene_positions(genes: pd.Index, var_ids: Sequence[str]) -> np.ndarray:
     """The positions in `genes` of the `feature_id`s of `var_ids`, in increasing order."""
     if isinstance(var_ids, str):
         raise TypeError("var_ids must be a sequence of feature_id strings")
-    unknown = sorted(set(var_ids) - set(genes))
+    wanted = set(var_ids)
+    unknown = sorted(wanted - set(genes))
     if unknown:
         raise ValueError(f"the gene reference holds no feature_id {unknown}")
-    return np.flatnonzero(genes.isin(list(var_ids)))
+    return np.flatnonzero(genes.isin(list(wanted)))
 
 
 # These limits are fixed. Tune them when stores change their row order or chunk size.

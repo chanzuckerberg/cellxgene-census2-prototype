@@ -115,7 +115,8 @@ def _var_rows(var: pd.DataFrame, var_filter: str) -> np.ndarray:
     match = CLAUSE.match(var_filter.strip())
     if match is None or match["column"] not in var.columns:
         raise Unsupported(
-            f"a var filter is one equality or membership clause: {var_filter!r}"
+            "a var filter is one equality or membership clause on a column of "
+            f"var: {var_filter!r}"
         )
     values = _values(match["value"])
     return var[match["column"]].astype(str).isin(values).to_numpy()

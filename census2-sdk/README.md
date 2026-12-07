@@ -144,9 +144,9 @@ reference order, as in `get_var`, and the SDK ignores the order and the duplicat
 `feature_id` that the reference does not hold raises `ValueError`. The normalized values of a gene
 are the same with and without `var_ids`, because the SDK calculates them from every gene of a cell.
 
-With `var_ids`, the SDK reads the same data from each store as without it, so the read time is the
-same. It removes the other genes of a store before it concatenates the stores. Thus the memory of
-the result increases with the number of selected genes.
+With `var_ids`, the SDK reads the same data from each store as without it. It removes the other
+genes of a store before it concatenates the stores. Thus the memory of the result increases with
+the number of selected genes.
 
 When no cell matches, `get_anndata` returns an AnnData with zero rows, as Census 1 does. The result
 has the `obs` columns with their types, the `var` above, each layer of `layers`, and
@@ -181,8 +181,9 @@ var = census.get_var("homo_sapiens")
 ```
 
 `get_var` returns the `var` of an organism, which is the pinned gene reference as the stores hold
-it. The frame is the `var` of a `get_anndata` result, and the SDK reads it from one store. Every
-catalog row of the organism must record the gene reference version that the SDK pins.
+it. The frame is the `var` of a `get_anndata` result without `var_ids`, and the SDK reads it from
+one store. Every catalog row of the organism must record the gene reference version that the SDK
+pins.
 
 ## Presence matrix
 
