@@ -147,7 +147,7 @@ The result holds:
 - `obs_names`, `<dataset_id>_<observation_joinid>`. The index has no name, so `write_h5ad` and
   `write_zarr` accept the result.
 - `uns["census2"]`, the sources, the releases among them, the count of catalog rows for the
-  organism, and the count of stores opened
+  organism, the count of stores opened, and the count of stores that the catalog proved whole
 
 When no cell matches, `get_anndata` returns None.
 

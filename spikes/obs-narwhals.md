@@ -10,9 +10,11 @@ any boolean `narwhals.Expr`. A typed layer on top builds the same plain expressi
 does not need it.
 
 The spike follows #48 (`spike/obs-arrow-native`), which used pyarrow compute expressions inside a
-typed `Query` class of the SDK. #59 (anndata core input) questioned that class. The discussion
-there favors Narwhals expressions, which annsel also uses to filter an AnnData. This branch keeps
-#48's reads and its catalog test, and replaces the class with Narwhals expressions.
+typed `Query` class of the SDK. #59, input from an anndata core maintainer, questioned that class
+and proposed typed columns on `anndata.acc` accessors. Accessors name a column but have no
+predicates yet, so the predicates must come from an expression library. annsel filters an AnnData
+with Narwhals expressions. This branch keeps #48's reads and its catalog test, and replaces the
+class with Narwhals expressions.
 
 ## 1. Two layers over one schema
 
@@ -171,8 +173,9 @@ the RE2 pattern of the multi-valued columns.
 - A regular expression or a list column for the multi-valued `disease` columns.
 - The scverse accessors as a later base for the typed layer.
 - A serialized form of a filter, for a client in R.
-- A filter on the values of `X`, which a row-major `X` makes expensive.
-- The same cells as an in-memory Narwhals filter (`nw.from_native(obs).filter(expr)`) over the
+- A filter on the values of `X`, as annsel's `x=`. It waits for the discussion of a CSC copy of
+  `X` next to the CSR: with a row-major `X`, a test of one gene reads the whole matrix.
+- A hardening follow-up: the same cells as an in-memory Narwhals filter (`nw.from_native(obs).filter(expr)`) over the
   concatenation of every store. The core tests check this on the test stores. A check on the
   corpus would state the equivalence of "narrow in Census, refine locally with the same
   expression" directly.

@@ -4,14 +4,14 @@ The core of the SDK takes a filter as a plain `narwhals.Expr`, such as
 
     (nw.col("tissue") == "lung") & ~nw.col("sex").is_in(["male"])
 
-An obs filter selects cells, and a var filter selects genes. The functions of this
-module serve both. The plan matters for an obs filter, because the cells are in
-many stores. A var filter evaluates once, on the `var` of one store.
-
 and every capability of the core works for such an expression, written by hand. The
 core has no query class and no expression helpers. The typed layer
 (`census2_sdk.typed_columns`) is optional: it builds the same plain expressions, and
 this module does not import it.
+
+An obs filter selects cells, and a var filter selects genes. The functions of this
+module serve both. The plan matters for an obs filter, because the cells are in
+many stores. A var filter evaluates once, on the `var` of one store.
 
 The SDK plans a filter before it evaluates it. `analyze` walks the expression and
 gives an `Analysis`:
