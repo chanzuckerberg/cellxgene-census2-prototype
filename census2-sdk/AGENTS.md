@@ -100,6 +100,24 @@ and `indices` of the selected rows, so a query does not load the whole `X`. `var
 `read_lazy` is not used because it does not round-trip in anndata 0.13 (see the writer's
 `AGENTS.md`).
 
+## The catalog test
+
+`census2_sdk.value_sets` tests a filter against the catalog with the filter itself. For each row
+of the organism, it makes a table of every combination of the row's value sets, for the columns
+of the filter, and Narwhals evaluates the filter on all the tables at once. A column without a
+value set is a null of its schema type. A row where every combination is false is excluded, and a
+row where every combination is true and no column is unknown is whole: the SDK reads no filter
+column of its store. This one test replaces the mapping test of the hints, and it also prunes `|`
+and `~`.
+
+The test needs a filter whose columns the plan names and whose every operation gives null for a
+null input. For another filter, or when the evaluation raises, every row of the organism stays
+and none is whole. A row whose table would pass `MAX_COMBINATIONS` rows makes its largest sets
+unknown until the table fits, so the row stays sound and is not whole.
+
+A whole store keeps its null cells, because the proof relies on the store format's rule that an
+indexed column holds no null. A store that the writer did not write can break that rule.
+
 ## The obs read
 
 `census2_sdk.obs_read` reads `obs` columns with zarr directly, by anndata's on-disk format, and not

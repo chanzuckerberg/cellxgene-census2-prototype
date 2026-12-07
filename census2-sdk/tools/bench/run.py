@@ -35,7 +35,6 @@ from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
-import anndata
 import pandas as pd
 import zarr
 import zarr.storage
@@ -269,12 +268,9 @@ def run(
             census2_sdk.__dict__["open_store"] = original
             _catalog.open_store = original
         t2 = time.monotonic()
-        record["stores_opened"] = len(
-            _catalog.exclude(
-                census.catalog, ORGANISM, _catalog.canonicalize(obs_filter)
-            )
-        )
-        record["cells"] = int(adata.n_obs) if isinstance(adata, anndata.AnnData) else 0
+        opened = 0 if adata is None else int(adata.uns["census2"]["stores_opened"])
+        record["stores_opened"] = opened
+        record["cells"] = 0 if adata is None else int(adata.n_obs)
     else:
         read: Callable[[str], int] = {
             "open": open_only,

@@ -82,6 +82,7 @@ from census2_sdk import catalog as _catalog
 from census2_sdk import filter_expr, obs_read
 from census2_sdk import normalize as _normalize
 from census2_sdk import release as _release
+from census2_sdk import value_sets as _value_sets
 from census2_sdk.catalog import CanonicalFilter, Filter, open_store, unrecorded
 from census2_sdk.filter_expr import Analysis
 from census2_sdk.gene_reference import ORGANISMS
@@ -165,11 +166,9 @@ class Census:
         unknown = sorted(set(layers) - {"normalized"})
         if unknown:
             raise ValueError(f"no layer {unknown}; the one layer is 'normalized'")
-        canonical = _catalog.canonicalize(obs_filter)
-        expr = _mapping_filter(canonical)
+        expr = _mapping_filter(_catalog.canonicalize(obs_filter))
         analysis = _plan(expr)
-        rows = _catalog.exclude(self.catalog, organism, canonical)
-        rows = rows.assign(whole=expr is None)
+        rows = self._candidates(organism, expr, analysis)
         _check_composition(rows, ORGANISMS[organism]["version"])
 
         records = cast("list[dict[str, Any]]", rows.to_dict("records"))
@@ -225,11 +224,9 @@ class Census:
 
         `max_workers` has the same function as in `get_anndata`.
         """
-        canonical = _catalog.canonicalize(obs_filter)
-        expr = _mapping_filter(canonical)
+        expr = _mapping_filter(_catalog.canonicalize(obs_filter))
         analysis = _plan(expr)
-        rows = _catalog.exclude(self.catalog, organism, canonical)
-        rows = rows.assign(whole=expr is None)
+        rows = self._candidates(organism, expr, analysis)
         _check_composition(rows, ORGANISMS[organism]["version"])
 
         records = cast("list[dict[str, Any]]", rows.to_dict("records"))
@@ -261,7 +258,7 @@ class Census:
         that the SDK pins. Sources that hold no store of the organism raise
         ValueError.
         """
-        rows = _catalog.exclude(self.catalog, organism, None)
+        rows = _catalog.organism_rows(self.catalog, organism)
         if not len(rows):
             raise ValueError(f"the sources hold no store of {organism}")
         _check_reference(rows, ORGANISMS[organism]["version"])
@@ -289,7 +286,7 @@ class Census:
         compare the gene identifiers of each store.
         """
         genes = self.get_var(organism).index
-        rows = _catalog.exclude(self.catalog, organism, None)
+        rows = _catalog.organism_rows(self.catalog, organism)
         uris = list(rows["store_uri"].astype(str))
         bucket_clients = _catalog.clients(uris)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -334,7 +331,7 @@ class Census:
         if uncounted:
             raise ValueError(f"the catalog counts no {uncounted}; use get_anndata")
         counts = self._cell_counts()
-        scoped = self.catalog[self.catalog["organism"] == organism]
+        scoped = _catalog.organism_rows(self.catalog, organism)
         rows = counts[counts["dataset_version_id"].isin(scoped["dataset_version_id"])]
         n_cells = rows["n_cells"].to_numpy()
         if expr is None:
@@ -352,6 +349,20 @@ class Census:
         )
         values, _ = filter_expr.evaluate(entries, expr, analysis)
         return int(n_cells[values].sum())
+
+    def _candidates(
+        self, organism: str, expr: nw.Expr | None, analysis: Analysis
+    ) -> pd.DataFrame:
+        """The catalog rows of `organism` that can hold a selected cell.
+
+        The value sets of each row decide (`census2_sdk.value_sets`). The `whole`
+        column is true for a row whose every cell matches. The SDK reads no filter
+        column of its store.
+        """
+        rows = _catalog.organism_rows(self.catalog, organism)
+        records = cast("list[dict[str, Any]]", rows.to_dict("records"))
+        keep, whole = _value_sets.test(records, expr, analysis)
+        return rows[keep].assign(whole=whole[keep])
 
     def _cell_counts(self) -> pd.DataFrame:
         """The cell count entries of all sources, from the catalog content."""
