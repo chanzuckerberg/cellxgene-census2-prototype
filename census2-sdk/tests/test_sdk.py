@@ -296,15 +296,9 @@ def test_concurrent_reads_match_one_at_a_time(
     done = {dataset_id: threading.Event() for dataset_id in order}
     finished: list[str] = []
 
-    def overlapping(
-        row: dict[str, Any],
-        expr: Any,
-        analysis: Any,
-        layers: Any = (),
-        bucket_clients: Any = None,
-    ) -> anndata.AnnData | None:
+    def overlapping(row: dict[str, Any], *args: Any) -> anndata.AnnData | None:
         all_running.wait()
-        part = read_store(row, expr, analysis, layers, bucket_clients)
+        part = read_store(row, *args)
         position = order.index(row["dataset_id"])
         if position + 1 < len(order):
             assert done[order[position + 1]].wait(timeout=10)

@@ -140,15 +140,39 @@ The result holds:
 - `layers["normalized"]`, with `layers=["normalized"]`: the Census 1 normalized values, which the
   SDK calculates from the counts on read. The SDK does not round them to 15 mantissa bits as
   Census 1 does, so they differ from Census 1 by less than 2^-15 relative.
-- `var`, the pinned gene reference for the organism (GENCODE v48 for human, 78,894 rows)
+- `var`, the pinned gene reference for the organism (GENCODE v48 for human, 78,894 rows), or
+  the genes that `var_filter` selects
 - `obs`, the columns that all selected stores hold, which include `dataset_id` and
-  `observation_joinid`
+  `observation_joinid`, or the columns that `column_names` names
 - `obs_names`, `<dataset_id>_<observation_joinid>`. The index has no name, so `write_h5ad` and
   `write_zarr` accept the result.
 - `uns["census2"]`, the sources, the releases among them, the count of catalog rows for the
   organism, and the count of stores opened
 
 When no cell matches, `get_anndata` returns None.
+
+### Select genes and `obs` columns
+
+```python
+genes = nw.col("feature_name").is_in(["CD4", "CD8A"])
+adata = census.get_anndata(
+    "homo_sapiens", lung, var_filter=genes, column_names=["cell_type", "donor_id"]
+)
+```
+
+`var_filter` is a boolean Narwhals expression on the `var` columns, or None for every gene. The
+SDK evaluates it once for each query, on the `var` of the first store that the catalog keeps, so
+the stores give the same genes. A filter can read the index of `var` (the `feature_id`s) as the
+column `_index`. A filter column that `var` does not hold raises `ValueError` before the SDK reads
+a store.
+
+The SDK reads the whole rows of `X` and calculates the normalized layer from all the genes of each
+cell. It then keeps the columns of the selected genes. Thus a var filter does not yet make the read
+of `X` smaller, and it makes the result smaller.
+
+`column_names` names the `obs` columns of the result, as in `get_obs`. From each store, the SDK
+reads only these columns, the filter columns, `dataset_id`, and `observation_joinid`, and also
+`assay_ontology_term_id` for the normalized layer.
 
 ## Read `obs` only
 
@@ -169,11 +193,13 @@ named column raises `ValueError`.
 
 ```python
 var = census.get_var("homo_sapiens")
+var = census.get_var("homo_sapiens", nw.col("feature_name").is_in(["CD4", "CD8A"]))
 ```
 
 `get_var` returns the `var` of an organism, which is the pinned gene reference as the stores hold
 it. The frame is the `var` of a `get_anndata` result, and the SDK reads it from one store. Every
-catalog row of the organism must record the gene reference version that the SDK pins.
+catalog row of the organism must record the gene reference version that the SDK pins. A
+`var_filter` selects genes, as in `get_anndata`.
 
 ## Presence matrix
 

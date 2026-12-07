@@ -59,6 +59,18 @@ in the same order, and concatenates by position. A store's `var` also marks the
 dataset's assayed genes in a `measured` column, and the result leaves that column out,
 because the result spans datasets.
 
+Genes and columns
+-----------------
+`var_filter` selects genes with a boolean Narwhals expression on the `var` columns.
+The SDK evaluates it once for each query. `column_names` names the `obs` columns of
+the result, and the SDK reads only these columns and the columns that the read
+needs.
+
+    genes = nw.col("feature_name").is_in(["CD4", "CD8A"])
+    adata = census.get_anndata(
+        "homo_sapiens", lung, var_filter=genes, column_names=["cell_type"]
+    )
+
 Other calls
 -----------
 `get_obs` returns the `obs` of the selected cells as a DataFrame. It reads no `X`,
@@ -67,9 +79,9 @@ and `column_names` limits the columns that it reads.
     obs = census.get_obs("homo_sapiens", lung, column_names=["sex"])
 
 `get_var` returns the `var` of an organism, which is the pinned gene reference as the
-stores hold it. It reads one store.
+stores hold it. It reads one store, and it takes the same `var_filter`.
 
-    var = census.get_var("homo_sapiens")
+    var = census.get_var("homo_sapiens", genes)
 
 `get_presence_matrix` returns the genes that each dataset of an organism measured, as
 a boolean DataFrame of `dataset_id` by `feature_id`. It opens every store of the
@@ -172,6 +184,8 @@ class Census:
         organism: str,
         obs_filter: nw.Expr | None = None,
         *,
+        var_filter: nw.Expr | None = None,
+        column_names: Sequence[str] | None = None,
         layers: Sequence[str] = (),
         max_workers: int = 1,
     ) -> anndata.AnnData | None:
@@ -181,9 +195,18 @@ class Census:
         Return None when no cell matches, whether or not the catalog excluded
         every store.
 
+        `var_filter` is a boolean Narwhals expression on the `var` columns, or None
+        for every gene. The result holds the genes where it is true, in reference
+        order. The SDK evaluates it once, on the `var` of the first store that the
+        catalog keeps (see `get_var`). It reads the whole rows of `X` from each store, calculates
+        the layers, and then keeps the columns of the selected genes.
+
+        `column_names` names the `obs` columns of the result, as in `get_obs`.
+
         `layers` names the layers to add next to the counts. The one layer is
         `normalized`, which the SDK calculates from the counts with the Census 1
-        algorithm, without its rounding (`census2_sdk.normalize`).
+        algorithm, without its rounding (`census2_sdk.normalize`). It reads
+        `assay_ontology_term_id`, whether or not `column_names` names it.
 
         `max_workers` is the largest number of stores that the SDK reads at the
         same time, and it must be a positive integer. The result is the same for
@@ -198,12 +221,18 @@ class Census:
 
         records = cast("list[dict[str, Any]]", rows.to_dict("records"))
         bucket_clients = _catalog.clients(rows["store_uri"].astype(str))
+        var, genes = None, None
+        if var_filter is not None and records:
+            # A var filter column that var does not hold raises before a store read.
+            var = _read_var(records[0], bucket_clients)
+            genes = _select_var(var, var_filter)
+            var = var.iloc[genes]
         # The default is one store at a time. Raise it after the store-count benchmark.
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             parts = list(
                 pool.map(
                     lambda row: _read_store(
-                        row, expr, analysis, layers, bucket_clients
+                        row, expr, analysis, layers, bucket_clients, genes, column_names
                     ),
                     records,
                 )
@@ -211,13 +240,17 @@ class Census:
         kept = [(p, r) for p, r in zip(parts, records, strict=True) if p is not None]
         if not kept:
             return None
-        _check_var([p for p, _ in kept], [str(r["store_uri"]) for _, r in kept])
+        names = [p.var_names for p, _ in kept]
+        uris = [str(r["store_uri"]) for _, r in kept]
+        if var is not None:
+            names, uris = [var.index, *names], [str(records[0]["store_uri"]), *uris]
+        _check_var(names, uris)
         result = anndata.concat([p for p, _ in kept], join="inner")
         if not result.obs_names.is_unique:
             raise SourceConflict("the cell key is not unique across the result")
         # Each part carries only the var index. The stores record one reference
-        # version and one index, so the first store supplies the var columns.
-        result.var = _read_var(kept[0][1], bucket_clients)
+        # version and one index, so one store supplies the var columns.
+        result.var = _read_var(kept[0][1], bucket_clients) if var is None else var
         result.uns["census2"] = {
             "sources": self.sources,
             "releases": dict(self.releases),
@@ -271,12 +304,17 @@ class Census:
             raise SourceConflict("the cell key is not unique across the result")
         return result
 
-    def get_var(self, organism: str) -> pd.DataFrame:
+    def get_var(self, organism: str, var_filter: nw.Expr | None = None) -> pd.DataFrame:
         """Return the `var` of `organism`: the pinned gene reference, as the stores hold it.
 
         The frame is the `var` of a `get_anndata` result. Every store of one organism
         holds the same reference (design 1.5), so the SDK reads the `var` of one
         store. The frame leaves out the `measured` column, which describes one dataset.
+
+        `var_filter` is a boolean Narwhals expression on the `var` columns, or None
+        for every gene. The frame then holds the genes where it is true. The filter
+        can also read the index of `var` (the `feature_id`s), as the column `_index`.
+        A filter column that `var` does not hold raises ValueError.
 
         Every catalog row of the organism must record the gene reference version
         that the SDK pins. Sources that hold no store of the organism raise
@@ -287,7 +325,8 @@ class Census:
             raise ValueError(f"the sources hold no store of {organism}")
         _check_reference(rows, ORGANISMS[organism]["version"])
         row = cast("dict[str, Any]", rows.iloc[0].to_dict())
-        return _read_var(row, _catalog.clients([str(row["store_uri"])]))
+        var = _read_var(row, _catalog.clients([str(row["store_uri"])]))
+        return var if var_filter is None else var.iloc[_select_var(var, var_filter)]
 
     def get_presence_matrix(
         self, organism: str, *, max_workers: int = 1
@@ -594,6 +633,8 @@ def _read_store(
     analysis: Analysis,
     layers: Sequence[str] = (),
     bucket_clients: _catalog.Clients | None = None,
+    genes: np.ndarray | None = None,
+    column_names: Sequence[str] | None = None,
 ) -> anndata.AnnData | None:
     """The selected cells of one store, or None when it selects none.
 
@@ -602,9 +643,18 @@ def _read_store(
     var columns from one store. `layers` names the layers to calculate from the
     counts. `bucket_clients` holds the obstore clients of the query
     (`catalog.clients`).
+
+    `genes` gives the positions of the selected genes, or None for every gene. The
+    SDK reads whole rows of `X` and calculates the layers first, because the
+    normalized values of a cell use all of its counts. It then keeps the columns
+    of `genes`. `column_names` names the `obs` columns, as in `_obs_frame`.
     """
     group = _open_row_store(row, bucket_clients)
-    read = _read_obs(group, row, expr, analysis)
+    named = None if column_names is None else list(dict.fromkeys(column_names))
+    needed = named
+    if named is not None and "normalized" in layers:
+        needed = list(dict.fromkeys([*named, "assay_ontology_term_id"]))
+    read = _read_obs(group, row, expr, analysis, needed)
     if read is None:
         return None
     obs, keep = read
@@ -622,8 +672,30 @@ def _read_store(
         if full_gene.any():
             length = np.asarray(read_elem(var_group["feature_length"]), dtype=np.int64)
         computed["normalized"] = _normalize.normalized(x, full_gene, length)
-
+    if genes is not None:
+        x, var = x[:, genes], var.iloc[genes]
+        computed = {name: layer[:, genes] for name, layer in computed.items()}
+    if named is not None:
+        obs = obs[named]
     return anndata.AnnData(X=x, obs=obs, var=var, layers=computed)
+
+
+def _select_var(var: pd.DataFrame, var_filter: nw.Expr) -> np.ndarray:
+    """The positions of the genes of `var` where `var_filter` is true.
+
+    The filter reads the columns of `var`. It reads the index under its name, or as
+    `_index` when it has none, as anndata stores it. A filter column that `var` does
+    not hold raises ValueError.
+    """
+    analysis = filter_expr.analyze(var_filter)
+    name = str(var.index.name or "_index")
+    frame = var if name in var.columns else var.rename_axis(name).reset_index()
+    missing = sorted((analysis.columns or set()) - set(frame.columns))
+    if missing:
+        raise ValueError(f"var has no column {missing}, which the var filter reads")
+    table = pa.Table.from_pandas(frame, preserve_index=False)
+    values, _ = filter_expr.evaluate(table, var_filter, analysis)
+    return np.flatnonzero(values)
 
 
 def _read_var(row: dict[str, Any], bucket_clients: _catalog.Clients) -> pd.DataFrame:
@@ -686,13 +758,17 @@ def _check_cell_key(obs: pd.DataFrame, store_uri: str) -> None:
         raise ValueError(f"{store_uri}: observation_joinid is null or not unique")
 
 
-def _check_var(parts: list[anndata.AnnData], store_uris: list[str]) -> None:
-    """Concatenation by position needs one `var`: every store's genes, in one order."""
-    if not parts:
+def _check_var(var_names: list[pd.Index], store_uris: list[str]) -> None:
+    """Concatenation by position needs one `var`: every store's genes, in one order.
+
+    With a var filter, `var_names` holds the selected genes of each store, which
+    are the genes of the result.
+    """
+    if not var_names:
         return
-    first = parts[0].var_names
-    for part, store_uri in zip(parts[1:], store_uris[1:], strict=True):
-        if not part.var_names.equals(first):
+    first = var_names[0]
+    for names, store_uri in zip(var_names[1:], store_uris[1:], strict=True):
+        if not names.equals(first):
             raise SourceConflict(
                 f"{store_uri}: var differs from {store_uris[0]}; the stores are not "
                 "on one gene reference"

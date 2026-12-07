@@ -96,7 +96,8 @@ does not remap genes.
 ## Sharp edges: anndata and zarr
 
 `anndata.io.sparse_dataset` over a CSR group reads the full `indptr`. It then reads only the `data`
-and `indices` of the selected rows, so a query does not load the whole `X`. `var` is read whole.
+and `indices` of the selected rows, so a query does not load the whole `X`. `var` is read whole,
+and a var filter selects the columns of `X` after the row read.
 `read_lazy` is not used because it does not round-trip in anndata 0.13 (see the writer's
 `AGENTS.md`).
 

@@ -161,16 +161,14 @@ QUERY = BoundQuery(
 
 
 class Empty:
-    def get_anndata(
-        self, organism: str, obs_filter: object, layers: object = ()
-    ) -> None:
+    def get_anndata(self, organism: str, obs_filter: object, **kwargs: object) -> None:
         return None
 
 
 def test_answer_lets_an_sdk_defect_fail_the_run() -> None:
     class Broken:
         def get_anndata(
-            self, organism: str, obs_filter: object, layers: object = ()
+            self, organism: str, obs_filter: object, **kwargs: object
         ) -> None:
             raise SourceConflict("the cell key is not unique across the result")
 
@@ -232,7 +230,7 @@ def test_run_one_fails_when_the_sdk_lacks_a_census_1_gene(
 ) -> None:
     class Stores:
         def get_anndata(
-            self, organism: str, obs_filter: object, layers: object = ()
+            self, organism: str, obs_filter: object, **kwargs: object
         ) -> ad.AnnData:
             return _adata(sdk_genes)
 
@@ -252,7 +250,11 @@ def test_answer_asks_the_sdk_for_the_query_layers(
 
     class Stores:
         def get_anndata(
-            self, organism: str, obs_filter: object, layers: Sequence[str] = ()
+            self,
+            organism: str,
+            obs_filter: object,
+            var_filter: object = None,
+            layers: Sequence[str] = (),
         ) -> ad.AnnData:
             seen.append(list(layers))
             adata = _adata(["g1", "g2"])
@@ -331,7 +333,7 @@ def test_run_one_accepts_only_the_float32_rounding_of_raw_sum(
 
     class Stores:
         def get_anndata(
-            self, organism: str, obs_filter: object, layers: object = ()
+            self, organism: str, obs_filter: object, **kwargs: object
         ) -> ad.AnnData:
             return cells(sdk_obs)
 
@@ -426,7 +428,7 @@ VAR_QUERY = replace(
 
 
 def test_answer_reads_var_through_get_var(stores: pathlib.Path) -> None:
-    """The clamp does not apply. A var filter selects genes after the read."""
+    """The clamp does not apply. The SDK evaluates the var filter."""
     census = census2_sdk.open_census([stores / "catalog.parquet"])
     reference = reference_var(REFERENCE_IDS)
     arrays, notes = answer(VAR_QUERY, census, LUNG[:1], PINS)
@@ -436,10 +438,13 @@ def test_answer_reads_var_through_get_var(stores: pathlib.Path) -> None:
         assert np.array_equal(arrays[name], array), name
     one_name = replace(VAR_QUERY, var_filter="feature_name in ['GENE3', 'GENE7']")
     arrays, notes = answer(one_name, census, LUNG, PINS)
-    assert list(arrays["var.feature_length"]) == [1000, 1000] and len(notes) == 1
-    for var_filter in ("feature_length >= 5", "symbol == 'GENE3'"):
-        with pytest.raises(Unsupported):
-            answer(replace(VAR_QUERY, var_filter=var_filter), census, LUNG, PINS)
+    assert list(arrays["var.feature_length"]) == [1000, 1000] and notes == []
+    with pytest.raises(Unsupported):
+        answer(replace(VAR_QUERY, var_filter="feature_length >= 5"), census, LUNG, PINS)
+    # A column that var does not hold is an error of the query, so the run fails.
+    symbol = replace(VAR_QUERY, var_filter="symbol == 'GENE3'")
+    with pytest.raises(ValueError, match=r"var has no column \['symbol'\]"):
+        answer(symbol, census, LUNG, PINS)
 
 
 @pytest.mark.parametrize(

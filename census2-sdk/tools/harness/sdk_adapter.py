@@ -7,10 +7,9 @@ the canonical arrays of the result. The comparator then reads the two sides in t
 form.
 
 The adapter translates a conjunction of equality and membership clauses on the obs
-columns. A query outside that grammar raises `Unsupported` with the reason, so the
-driver lists the query instead of a false difference. The SDK has no var filter.
-The adapter applies a var filter of one equality or membership clause to the result
-after the read. The notes of the answer say so.
+columns, and one on the var columns. A query outside that grammar raises
+`Unsupported` with the reason, so the driver lists the query instead of a false
+difference.
 
 A presence result is the matrix of `get_presence_matrix` in the order of the SDK. It
 also holds the `dataset_id` of each row and the `feature_id` of each column. The driver
@@ -22,11 +21,9 @@ import functools
 import operator
 import re
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any
 
 import narwhals as nw
-import numpy as np
-import pandas as pd
 from scipy import sparse
 
 import census2_sdk
@@ -110,13 +107,7 @@ def translate(value_filter: str, pins: dict[str, Any]) -> nw.Expr:
     string.
     """
     terms = []
-    for clause in clauses(value_filter):
-        match = CLAUSE.match(clause)
-        if match is None:
-            raise Unsupported(
-                f"the adapter takes equality and membership only: {clause!r}"
-            )
-        column, values = match["column"], _values(match["value"])
+    for column, values in _clauses(value_filter):
         if column in census2_sdk.schema.MULTIVALUED:
             if values != pins.get(f"{column}_matches"):
                 raise Unsupported(f"no bare term is pinned for {column} = {values}")
@@ -126,13 +117,23 @@ def translate(value_filter: str, pins: dict[str, Any]) -> nw.Expr:
     return functools.reduce(operator.and_, terms)
 
 
-def _var_rows(var: pd.DataFrame, var_filter: str) -> np.ndarray:
-    """The rows of `var` that one equality or membership clause selects."""
-    match = CLAUSE.match(var_filter.strip())
-    if match is None or match["column"] not in var.columns:
-        raise Unsupported(f"the SDK has no var filter: {var_filter!r}")
-    values = [str(v) for v in _values(match["value"])]
-    return var[match["column"]].astype(str).isin(values).to_numpy()
+def translate_var(var_filter: str) -> nw.Expr:
+    """The expression of a conjunction of equality and membership clauses on `var`."""
+    terms = [nw.col(column).is_in(values) for column, values in _clauses(var_filter)]
+    return functools.reduce(operator.and_, terms)
+
+
+def _clauses(value_filter: str) -> list[tuple[str, list[Any]]]:
+    """The column and the values of each clause of a conjunction."""
+    parsed = []
+    for clause in clauses(value_filter):
+        match = CLAUSE.match(clause)
+        if match is None:
+            raise Unsupported(
+                f"the adapter takes equality and membership only: {clause!r}"
+            )
+        parsed.append((match["column"], _values(match["value"])))
+    return parsed
 
 
 def answer(
@@ -155,14 +156,11 @@ def answer(
         presence = census.get_presence_matrix(organism, max_workers=PRESENCE_WORKERS)
         matrix = sparse.csr_matrix(presence.to_numpy())
         return presence_arrays(matrix, presence.index, presence.columns), []
-    selected = "genes selected after the read; the SDK has no var filter"
+    var_filter = translate_var(query.var_filter) if query.var_filter else None
     if query.accessor == "get_var":
         # The oracle runner does not clamp a `get_var` query, so the clamp does not apply.
-        var = census.get_var(organism)
-        if not query.var_filter:
-            return canonicalize_frame("var", var), []
-        kept = var[_var_rows(var, query.var_filter)]
-        return canonicalize_frame("var", kept), [selected]
+        var = census.get_var(organism, var_filter)
+        return canonicalize_frame("var", var), []
 
     obs_filter = nw.col("dataset_id").is_in(sorted(clamp))
     if query.obs_filter:
@@ -176,14 +174,10 @@ def answer(
             raise NoCells("the SDK selected no cell")
         return canonicalize_frame("obs", obs), []
     layers = [name for name in query.layers if name != "raw"]
-    adata = census.get_anndata(organism, obs_filter, layers=layers)
+    adata = census.get_anndata(
+        organism, obs_filter, var_filter=var_filter, layers=layers
+    )
     if adata is None:
         raise NoCells("the SDK selected no cell")
-
-    notes = []
-    if query.var_filter:
-        keep = _var_rows(cast("pd.DataFrame", adata.var), query.var_filter)
-        adata = adata[:, keep].copy()
-        notes.append(selected)
     adata.uns["x_layer_name"] = "raw"
-    return canonicalize_anndata(adata), notes
+    return canonicalize_anndata(adata), []

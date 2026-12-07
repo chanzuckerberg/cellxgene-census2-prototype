@@ -4,6 +4,10 @@ The core of the SDK takes a filter as a plain `narwhals.Expr`, such as
 
     (nw.col("tissue") == "lung") & ~nw.col("sex").is_in(["male"])
 
+An obs filter selects cells, and a var filter selects genes. The functions of this
+module serve both. The plan matters for an obs filter, because the cells are in
+many stores. A var filter evaluates once, on the `var` of one store.
+
 and every capability of the core works for such an expression, written by hand. The
 core has no query class and no expression helpers. The typed layer
 (`census2_sdk.typed_columns`) is optional: it builds the same plain expressions, and
@@ -12,9 +16,9 @@ this module does not import it.
 The SDK plans a filter before it evaluates it. `analyze` walks the expression and
 gives an `Analysis`:
 
-- `columns`: the `obs` columns that the filter reads. From each store, the SDK reads
-  only these columns before it evaluates the filter, and a categorical column as its
-  codes. A store whose value sets prove that every cell matches reads none of them.
+- `columns`: the columns that the filter reads. From each store, the SDK reads only
+  these `obs` columns before it evaluates an obs filter, and a categorical column as
+  its codes. A store whose value sets prove that every cell matches reads none of them.
 - `null_safe`: true when each operation of the filter gives null for a null input.
   The catalog test (`census2_sdk.value_sets`) evaluates the filter with a null for
   each value that the catalog does not know, so it is sound only for such a filter.
@@ -22,8 +26,9 @@ gives an `Analysis`:
   pyarrow has no string kernels for dictionary arrays, so `evaluate` decodes these
   columns first. `==` and `is_in` work on the codes.
 
-`evaluate` puts the columns in a pyarrow table and evaluates the filter with
-Narwhals, for each cell of a store and for each combination of the catalog test.
+`evaluate` evaluates the filter with Narwhals on a pyarrow table: the cells of a
+store, the combinations of the catalog test, the cell counts of the catalog, or the
+genes of `var`.
 
 **The fail-safe rule.** A gap in the walk costs speed and never correctness. When the
 walk finds an operation that it does not know, `columns` is None, and the SDK reads
@@ -82,7 +87,7 @@ def analyze(expr: nw.Expr) -> Analysis:
     """
     if not isinstance(expr, nw.Expr):
         raise TypeError(
-            f"an obs filter is a narwhals.Expr, such as nw.col('tissue') == 'lung', "
+            f"a filter is a narwhals.Expr, such as nw.col('tissue') == 'lung', "
             f"not {type(expr).__name__}"
         )
     columns: set[str] = set()
@@ -144,7 +149,7 @@ def evaluate(
     frame = nw.from_native(table, eager_only=True)
     result = frame.with_columns(expr.alias(KEEP))[KEEP].to_native()
     if result.type != pa.bool_():
-        raise TypeError(f"the obs filter gives {result.type}, not bool")
+        raise TypeError(f"the filter gives {result.type}, not bool")
     values = np.asarray(result.fill_null(False), dtype=bool)
     valid = np.asarray(result.is_valid(), dtype=bool)
     return values, valid

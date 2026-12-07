@@ -1,4 +1,4 @@
-"""Tests for the untyped core: an obs filter is any boolean Narwhals expression.
+"""Tests for the untyped core: a filter is any boolean Narwhals expression.
 
 These tests build each filter by hand from `nw.col`, and they use no part of the
 typed layer. Each capability of the core works for such a filter.
@@ -16,7 +16,9 @@ import pytest
 import zarr
 from anndata.io import read_elem
 from test_sdk import (
+    REFERENCE_IDS,
     STORES,
+    X,
     corpus,
     log_reads,
     make_store,
@@ -498,3 +500,91 @@ def test_a_missing_filter_column_raises_in_each_call(corpus: dict[str, Path]) ->
             call("homo_sapiens", donor)
     with pytest.raises(ValueError, match="the catalog counts no"):
         census.count_cells("homo_sapiens", donor)
+
+
+# --- the var filter, and the obs columns of get_anndata -------------------------------
+
+
+def test_the_var_filter_selects_the_genes(corpus: dict[str, Path]) -> None:
+    """The genes equal a filter of the whole var, and X and the layer keep their columns."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    full = census.get_var("homo_sapiens")
+    genes = nw.col("feature_id").is_in(REFERENCE_IDS[3:8]) | (
+        nw.col("feature_name") == "GENE15"
+    )
+    want = full["feature_id"].isin(REFERENCE_IDS[3:8]) | (
+        full["feature_name"] == "GENE15"
+    )
+    var = census.get_var("homo_sapiens", genes)
+    pd.testing.assert_frame_equal(var, full[want])
+
+    lung = nw.col("tissue") == "lung"
+    every = census.get_anndata("homo_sapiens", lung, layers=["normalized"])
+    result = census.get_anndata(
+        "homo_sapiens", lung, var_filter=genes, layers=["normalized"]
+    )
+    assert every is not None and result is not None
+    pd.testing.assert_frame_equal(cast("pd.DataFrame", result.var), var)
+    columns = np.flatnonzero(want.to_numpy())
+    assert np.array_equal(X(result).toarray(), X(every).toarray()[:, columns])
+    normalized = cast("Any", every.layers["normalized"]).toarray()[:, columns]
+    assert np.array_equal(
+        cast("Any", result.layers["normalized"]).toarray(), normalized
+    )
+    pd.testing.assert_frame_equal(
+        cast("pd.DataFrame", result.obs), cast("pd.DataFrame", every.obs)
+    )
+
+
+def test_the_var_filter_reads_the_index_as_its_own_column(
+    corpus: dict[str, Path],
+) -> None:
+    """The index of var has no name, so a filter reads it as `_index`."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    var = census.get_var("homo_sapiens", nw.col("_index").str.ends_with("7"))
+    assert list(var.index) == [g for g in REFERENCE_IDS if g.endswith("7")]
+
+
+def test_a_missing_var_column_raises_before_a_store_read(
+    corpus: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    census = census2_sdk.open_census([corpus["catalog"]])
+    symbol = nw.col("symbol") == "GENE3"
+    with pytest.raises(ValueError, match=r"var has no column \['symbol'\]"):
+        census.get_var("homo_sapiens", symbol)
+    keys = log_reads(monkeypatch)
+    with pytest.raises(ValueError, match=r"var has no column \['symbol'\]"):
+        census.get_anndata("homo_sapiens", var_filter=symbol)
+    assert not [k for k in read_arrays(keys) if not k.startswith("var/")]
+
+
+def test_get_anndata_reads_only_the_named_columns(
+    corpus: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The result holds the named columns, and the reads take no other column.
+
+    The SDK also reads the filter columns, `dataset_id`, and the cell key. For the
+    normalized layer, it reads `assay_ontology_term_id`, and the result leaves it
+    out when the call does not name it.
+    """
+    census = census2_sdk.open_census([corpus["catalog"]])
+    # The cell key has no value set, so no store is whole and each reads the filter.
+    expr = nw.col("observation_joinid") != "ds-b-4"
+    every = census.get_anndata("homo_sapiens", expr, layers=["normalized"])
+    assert every is not None
+    keys = log_reads(monkeypatch)
+    result = census.get_anndata(
+        "homo_sapiens", expr, column_names=["disease"], layers=["normalized"]
+    )
+    assert result is not None
+    assert list(result.obs.columns) == ["disease"]
+    pd.testing.assert_frame_equal(
+        cast("pd.DataFrame", result.obs), cast("pd.DataFrame", every.obs)[["disease"]]
+    )
+    assert np.array_equal(
+        cast("Any", result.layers["normalized"]).toarray(),
+        cast("Any", every.layers["normalized"]).toarray(),
+    )
+    read = {k.split("/")[1] for k in read_arrays(keys) if k.startswith("obs/")}
+    needed = {"disease", "observation_joinid", "dataset_id", "assay_ontology_term_id"}
+    assert read == needed
