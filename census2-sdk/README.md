@@ -302,8 +302,9 @@ n = census.count_cells(
 `count_cells` counts the selected cells from the catalog and opens no store. Each catalog row holds
 the cell counts of its store, one for each combination of the counted columns. The SDK evaluates
 the filter on these combinations and sums the counts that it selects. A cell matches by the rule of
-`get_anndata`, so the count equals the `n_obs` of the result of `get_anndata` when there is one. A
-count joins no matrices, so it does not apply the checks before concatenation. The filter takes the
+`get_anndata`, so the count equals the `n_obs` of the result of `get_anndata` when there is one.
+A store that holds a null in an indexed column breaks the store format, and the two can differ for
+it (see `AGENTS.md`, "The catalog test"). A count joins no matrices, so it does not apply the checks before concatenation. The filter takes the
 columns of `catalog.COUNTED`, `dataset_id`, and `is_primary_data`. A filter on another column, or
 one whose columns the plan cannot name, raises `ValueError`.
 
