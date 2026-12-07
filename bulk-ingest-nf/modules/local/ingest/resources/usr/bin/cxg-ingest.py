@@ -160,6 +160,36 @@ def gene_counts(x: sp.csr_matrix) -> np.ndarray:
     return np.bincount(x.indices, minlength=x.shape[1])
 
 
+def _mix(v: np.ndarray) -> np.ndarray:
+    """Mix each uint64 of `v` with the splitmix64 finalizer, in which the products wrap."""
+    v = (v ^ (v >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    v = (v ^ (v >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return v ^ (v >> np.uint64(31))
+
+
+def row_digests(x: sp.csr_matrix, positions: np.ndarray) -> np.ndarray:
+    """One uint64 for each row, from its nonzero values and their gene positions.
+
+    `positions` is the gene position, in the store's `var`, of each column of
+    `x`. The function merges the duplicates of a row and removes its explicit
+    zeros. It then mixes each nonzero value, as float64, with its gene position
+    into one number. The digest of the row is the sum of these numbers, modulo
+    2^64. The sum is the same for every order of the values in the row.
+
+    Two rows with equal nonzero values at equal genes have equal digests. Two
+    rows that differ get different digests, except for a collision of the
+    64-bit sums.
+    """
+    x = x.copy()
+    x.sum_duplicates()
+    x.eliminate_zeros()
+    bits = x.data.astype(np.float64).view(np.uint64)
+    mixed = _mix(bits ^ _mix(positions[x.indices].astype(np.uint64) + np.uint64(1)))
+    # A wrapped running sum gives the sum of each row, an empty row included.
+    total = np.r_[np.uint64(0), np.cumsum(mixed, dtype=np.uint64)]
+    return total[x.indptr[1:]] - total[x.indptr[:-1]]
+
+
 def check(
     src: str, dst: str, written: dict, summary: dict, gene_nnz: np.ndarray
 ) -> dict:
@@ -174,12 +204,16 @@ def check(
 
     `summary` is the summary record that the store must hold.
 
-    The store holds the source cells that the cell filters keep, in source
-    order. Its obs index must be the source index without the dropped cells,
-    and the number of cells dropped must be the total of `dropped_cells`. Each
-    comparison below reads the source at the kept cells. The check does not
-    repeat the filters, and so it does not show that the right cells were
-    dropped.
+    The store holds the source cells that the cell filters keep, in cell
+    order (design 1.4). The check finds each cell of the store in the source by
+    its `observation_joinid`, and it compares every per-cell value by that key.
+    Each cell must keep its obs index, and the number of cells dropped must be
+    the total of `dropped_cells`. The check does not repeat the filters, and so
+    it does not show that the right cells were dropped.
+
+    The cells must be sorted by the `CELL_ORDER` columns as strings. Cells that
+    are equal in the five columns must be in source order. The check sorts the
+    source `obs` with its own code.
 
     The store's obs must hold exactly the columns of `OBS_COLUMNS`, in order,
     each of its type. `dataset_id` must hold the summary record's value, the
@@ -194,12 +228,15 @@ def check(
     The store's `var` is the gene reference, so it is not compared with the
     source `var`. The store's `X` must hold the source counts (`raw/X`, else
     `X`) of every feature except the `dropped_var_features`, each at the
-    position of its `feature_id` in the store's `var`. The check reads the store
-    at those positions and compares the values with the source, one block of
-    rows at a time. The writer moves each source column to its position, and
-    the check reads each position back. Thus the check does not repeat the
-    writer's code. Equal nonzero counts per block show that no value is outside
-    those positions.
+    position of its `feature_id` in the store's `var`.
+
+    A cell has another position in the store than in the source. Thus the check
+    reads each matrix one time, in its own order, one block of rows at a time.
+    It reduces each cell to one digest of its nonzero values and their gene
+    positions (see `row_digests`), and compares the digests by cell key. The
+    digest of a source cell uses the position that the store's `var` gives each
+    feature. A value at another gene or in another cell changes the digest of a
+    cell, and the failure then names that cell.
 
     `gene_nnz` is the array of the per-gene nnz file. It must be `int64` in the
     order of the store's `var`. At the position of each kept source feature, it
@@ -245,16 +282,35 @@ def check(
         a, b = read_elem(f["obs"]), read_elem(zroot["obs"])
         result["compared"].append("obs")
         schema = census2_dataset_writer.OBS_COLUMNS
-        keep = a.index.isin(b.index)
-        if not a.index[keep].equals(b.index):
-            fail("obs", "index is not the source index without the dropped cells")
+        # The store holds the cells in cell order, so find each one in the
+        # source by its cell key. Nothing can be compared without that.
+        key = "observation_joinid"
+        source_keys = pd.Index(a[key].astype(str))
+        if key not in b.columns or not source_keys.is_unique:
+            fail("obs", f"{key} is absent from the store or repeats in the source")
+            return result
+        # The source position of each cell of the store.
+        source_pos = source_keys.get_indexer(pd.Index(b[key].astype(str)))
+        if (source_pos < 0).any() or len(set(source_pos)) != len(source_pos):
+            fail("obs", f"{key} does not name one source cell for each store cell")
+            return result
+        keep = np.zeros(len(a), dtype=bool)
+        keep[source_pos] = True
+        if not a.index[source_pos].equals(b.index):
+            fail("obs", "a cell does not keep its source index")
+        order_columns = list(census2_dataset_writer.CELL_ORDER)
+        if set(order_columns) <= set(a.columns):
+            kept_obs = a.loc[keep, order_columns].astype(str).reset_index(drop=True)
+            in_order = kept_obs.sort_values(order_columns, kind="stable").index
+            if not np.array_equal(np.flatnonzero(keep)[in_order], source_pos):
+                fail("obs", f"the cells are not in the order of {order_columns}")
         if int((~keep).sum()) != sum(written["dropped_cells"].values()):
             fail(
                 "obs",
                 f"{int((~keep).sum())} cells dropped, "
                 f"expected {sum(written['dropped_cells'].values())}",
             )
-        a = a[keep]
+        a = a.iloc[source_pos]
         if list(b.columns) != [name for name, _ in schema]:
             fail("obs", f"columns {list(b.columns)} are not the schema's")
         else:
@@ -320,52 +376,56 @@ def check(
                 fail("X", f"shape {store_x.shape} != {(n_kept, len(var))}")
             else:
                 step = census2_dataset_writer.row_chunk(h5o, n_rows)
-                nnz = 0
+                # One pass over the source, in source order.
                 expected = []
+                want_digests = []
                 source_nnz = np.zeros(len(columns), dtype=np.int64)
-                # The store keeps source order, so a running offset finds each block.
-                start = 0
                 for i in range(0, n_rows, step):
                     rows = slice(i, min(i + step, n_rows))
-                    kept_rows = keep[rows]
-                    stop = start + int(kept_rows.sum())
-                    want = sp.csr_matrix(source_x[rows])[kept_rows][:, columns]
-                    got = sp.csr_matrix(store_x[start:stop])
+                    want = sp.csr_matrix(source_x[rows])[keep[rows]][:, columns]
                     expected.append(row_stats(want))
+                    want_digests.append(row_digests(want, positions))
                     source_nnz += gene_counts(want)
-                    start = stop
+                # One pass over the store, in store order.
+                nnz = 0
+                got_digests = []
+                every_gene = np.arange(len(var))
+                for i in range(0, n_kept, step):
+                    got = sp.csr_matrix(store_x[i : i + step])
                     nnz += got.count_nonzero()
-                    if got.dtype != want.dtype:
-                        fail("X", f"dtype {got.dtype} != source {want.dtype}")
-                        break
-                    if (got[:, positions] != want).nnz or (
-                        got.count_nonzero() != want.count_nonzero()
-                    ):
-                        fail(
-                            "X",
-                            f"values differ in source rows {rows.start}:{rows.stop}",
-                        )
-                        break
+                    got_digests.append(row_digests(got, every_gene))
                 result["X.nnz"] = int(nnz)
                 result["X.source"] = counts
-                # A failed block stops the loop early, so compare after a full pass.
-                complete = sum(len(e) for e in expected) == len(b)
-                if complete and set(STATS) <= set(b.columns):
-                    want_stats = np.vstack(expected)
+                if got.dtype != want.dtype:
+                    fail("X", f"dtype {got.dtype} != source {want.dtype}")
+                # Row `i` of the source passes belongs to the kept source cell
+                # `i`. This gives the row of each cell of the store.
+                source_row = (np.cumsum(keep) - 1)[source_pos]
+                differ = (
+                    np.concatenate(got_digests)
+                    != np.concatenate(want_digests)[source_row]
+                )
+                if differ.any():
+                    cells = ", ".join(b[key].astype(str)[differ][:5])
+                    fail(
+                        "X",
+                        f"values differ in {int(differ.sum())} cells, such as {cells}",
+                    )
+                if set(STATS) <= set(b.columns):
+                    want_stats = np.vstack(expected)[source_row]
                     for j, name in enumerate(STATS[:4]):
                         if not np.array_equal(b[name], want_stats[:, j]):
                             fail(f"obs.{name}", "differs from the source counts")
                     if (b["n_measured_vars"] != len(columns)).any():
                         fail("obs.n_measured_vars", f"is not {len(columns)}")
                     result["compared"].append("obs statistics")
-                if complete:
-                    want_nnz = np.zeros(len(var), dtype=np.int64)
-                    want_nnz[positions] = source_nnz
-                    if gene_nnz.dtype != np.int64:
-                        fail("gene_nnz", f"dtype {gene_nnz.dtype}, not int64")
-                    elif not np.array_equal(gene_nnz, want_nnz):
-                        fail("gene_nnz", "differs from the source counts")
-                    result["compared"].append("gene_nnz")
+                want_nnz = np.zeros(len(var), dtype=np.int64)
+                want_nnz[positions] = source_nnz
+                if gene_nnz.dtype != np.int64:
+                    fail("gene_nnz", f"dtype {gene_nnz.dtype}, not int64")
+                elif not np.array_equal(gene_nnz, want_nnz):
+                    fail("gene_nnz", "differs from the source counts")
+                result["compared"].append("gene_nnz")
         result["compared"].append("X")
 
     required = {"summary"} | {slot_group(s) for s in written["slots"]}

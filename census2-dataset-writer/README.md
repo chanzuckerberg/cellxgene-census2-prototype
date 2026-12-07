@@ -122,6 +122,27 @@ columns that Census 1 copies, the `tissue_general` pair, and five statistics of 
 - Census 1 also holds `soma_joinid`, a corpus-wide number that a store for one dataset cannot
   assign.
 
+## Cell order
+
+A store holds its cells sorted by cell type, then tissue, assay, disease, and donor (design 1.4).
+`CELL_ORDER` names the five `obs` columns of the sort: `cell_type_ontology_term_id`,
+`tissue_ontology_term_id`, `assay_ontology_term_id`, `disease_ontology_term_id`, and `donor_id`.
+The sort compares the values of a column as strings. Cells that are equal in the five columns keep
+their source order. `cell_order(obs)` gives the order.
+
+A query that filters by cell type keeps cells that are adjacent in the store. The SDK thus reads a
+small number of row ranges of `X`. A cell has another position in the store than in the source, and
+it keeps its obs index and its `observation_joinid`. Compare a store with its source by
+`observation_joinid`.
+
+`write` sorts the cells, and `build` returns them in source order. `write` sorts `X` through local
+files, so that its memory use follows the block size. The files go into a temporary directory
+under `scratch`, and `write` deletes them when it returns. The default `scratch` is the temporary
+directory of the system.
+
+On three datasets of 0.2 to 9.7 GB, the files took 1.6 to 1.7 times the size of the source h5ad. A
+dataset whose cells are already in order needs no files.
+
 ## Summary record
 
 Every store holds a summary record: the facts about the store that a catalog needs and that the
@@ -192,7 +213,7 @@ receipt.
 
 ```python
 census2_dataset_writer.provenance()
-# {'recipe': 'v2', 'slot_policy': 'census', 'zarr_format': 3,
+# {'recipe': 'v3', 'slot_policy': 'census', 'zarr_format': 3,
 #  'census2_dataset_writer_version': ..., 'anndata_version': ...,
 #  'zarr_version': ..., 'cellxgene_ontology_guide_version': ...}
 ```

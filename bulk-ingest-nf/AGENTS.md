@@ -76,9 +76,9 @@ kept source features.
 `census2_dataset_writer.cell_mask` applies the Census 1 cell filters (tissue type, assay, primary
 data on a spatial assay), and the store keeps only the cells that pass. The receipt counts the cells
 that each filter drops in `dropped_cells`, and the run report totals them. The round-trip check
-compares the store with the source rows that its `obs` index names. It requires that index to be the
-source index without the dropped cells, in order, and the number dropped to equal the receipt's
-total. The check does not apply the filters itself. On Census 1 LTS `2025-11-08`, the filters drop
+finds each cell of the store in the source by its `observation_joinid`. Each cell must keep its
+source index, and the number dropped must equal the receipt's total. The check does not apply the
+filters itself. On Census 1 LTS `2025-11-08`, the filters drop
 32,069 cells from 6 of 1,258 datasets. Each of the 6 stores then holds the Census 1 cell count.
 
 A breadcrumb for when the projection carries more columns, for example the perturbation fields that
@@ -91,13 +91,19 @@ one column per cell type. 6 of 100 randomly sampled human datasets held one, 1 o
 measured were all in `obs`, and the store's `var` is the pinned gene reference, so a `/` in a
 source `var` column does not reach the store.
 
+The writer sorts the cells of a store by cell type, then tissue, assay, disease, and donor
+(`census2_dataset_writer.cell_order`). A cell thus has another position in the store than in the
+source. The round-trip check compares every value of a cell by its `observation_joinid`. The check
+sorts the source `obs` with its own code, and the store must hold the cells in that order.
+
 `census2_dataset_writer.project_genes` puts the counts (`raw/X`, else `X`) in the store's `X`, on
 the pinned gene reference. The store has no `raw`. The store's summary record holds
 `gene_reference_version`. The receipt records the dropped non-gene features in
 `dropped_var_features`. Thus the round-trip check does not compare the matrix
-byte for byte. It reads the store's `X` at the reference position of each kept source feature, and
-compares the values with the source. It also requires equal nonzero counts. It does this one block
-of rows at a time. A gene that is not in the reference fails the task, because the writer does not
+byte for byte. It reads the source counts and the store's `X` one time each, one block of rows at
+a time. It reduces each cell to a 64-bit digest of its nonzero values and their reference
+positions, and compares the digests by `observation_joinid`. A failure names the cells whose
+digests are not equal. It does not name the genes. A gene that is not in the reference fails the task, because the writer does not
 map genes across reference versions.
 
 Part of the same breadcrumb: anndata 0.12 added a `disallow_forward_slash_in_h5ad` setting, on by
