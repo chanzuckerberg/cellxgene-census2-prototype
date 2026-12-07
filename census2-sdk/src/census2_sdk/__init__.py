@@ -78,7 +78,8 @@ from census2_sdk import catalog as _catalog
 from census2_sdk import normalize as _normalize
 from census2_sdk import release as _release
 from census2_sdk.catalog import CanonicalFilter, Filter, members, open_store, unrecorded
-from census2_sdk.gene_reference import MEASURED_COLUMN, ORGANISMS
+from census2_sdk.gene_reference import ORGANISMS
+from census2_sdk.schema import MEASURED_COLUMN
 
 __all__ = [
     "Census",

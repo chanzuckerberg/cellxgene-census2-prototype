@@ -28,5 +28,6 @@ repos:
         name: mypy (census2-dataset-writer)
         entry: sh -c 'cd census2-dataset-writer && mypy'
         language: system
-        files: ^census2-dataset-writer/
+        # The writer imports the obs schema from the SDK.
+        files: ^(census2-sdk|census2-dataset-writer)/
         pass_filenames: false

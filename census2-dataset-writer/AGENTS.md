@@ -76,13 +76,16 @@ corpus can be presented as the answer for them.
 
 ## The store format module
 
-`store_format.py` names what a store holds beyond AnnData-Zarr: the `obs` schema (`OBS_COLUMNS`,
-with the `dataset_id` column), the summary record and its check, and the name of the per-gene nnz
-file next to a store (`gene_nnz_name`). It keeps those definitions out
-of `__init__.py`, and the package re-exports them, so a caller writes
-`census2_dataset_writer.SummaryRecord`. The module imports only the standard library, and a test
-enforces that: a reader could then depend on it without the writer's dependencies. Keep it so. A
-definition that needs anndata, zarr, or numpy belongs elsewhere.
+The `obs` schema is in the SDK, in `census2_sdk.schema`. It is one generic class with one annotated
+attribute for each column, and `OBS_COLUMNS`, `ColType`, `DATASET_ID_COLUMN`, and the multi-valued
+columns follow from it. `MEASURED_COLUMN` is there too. The writer imports the schema, so the writer
+depends on `census2-sdk`, and no second list of the columns exists. The schema module imports only
+the standard library, and an SDK test enforces that.
+
+`store_format.py` names the rest of what a store holds beyond AnnData-Zarr: `DERIVED_OBS_COLUMNS`,
+the summary record and its check, and the name of the per-gene nnz file next to a store
+(`gene_nnz_name`). It keeps those definitions out of `__init__.py`, and the package re-exports
+them, so a caller writes `census2_dataset_writer.SummaryRecord`.
 
 ## Sharp edges: types
 

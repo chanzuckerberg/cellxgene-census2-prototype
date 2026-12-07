@@ -17,8 +17,9 @@ This file records the sharp edges of the code, and the scaffolding that the writ
 
 `tools/build_catalog.py` imports `census2-dataset-writer`, which defines the summary record, reads
 it, and checks its fields with `read_summary`. The builder thus shares one definition of the record
-with the writer. The SDK package does not depend on the writer, so a user of the SDK does not
-install it. The tests and mypy do need it, and CI installs it.
+with the writer. The writer depends on the SDK, which defines the `obs` schema
+(`census2_sdk.schema`). The SDK package does not depend on the writer, so a user of the SDK does not
+install it. The SDK's tools, tests, and mypy need the writer, and CI installs both.
 
 ## The cell counts
 
@@ -46,9 +47,9 @@ from that content, so they agree also when the catalog changes later. The live c
 ## The release builder
 
 `tools/build_release.py` imports the SDK and `census2-dataset-writer`. The SDK defines the manifest
-in `census2_sdk.release`. The writer defines the name of the `measured` column and the name of the
-per-gene nnz file. The SDK and the writer do not import each other, and neither imports the release
-builder.
+in `census2_sdk.release` and the name of the `measured` column in `census2_sdk.schema`. The writer
+defines the name of the per-gene nnz file. The SDK does not import the writer, and neither imports
+the release builder.
 
 The snapshot is the content that the builder read with `catalog.read`, and not a frame that pandas
 writes again. Thus the snapshot equals the live catalog, and the presence stores and the manifest
