@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Read the ingestion receipts and report on the run as a whole.
+"""Read the manifest and the ingestion receipts, and report on the run as a whole.
 
-Reads every receipt JSON named on the command line, writes one combined report,
-and prints a short version to stderr. It opens no store and no h5ad: every number
-comes from the receipts.
+Reads the manifest of the run and every receipt JSON named on the command line.
+Writes one combined report, and prints a short version to stderr. It opens no
+store and no h5ad: every number comes from the receipts.
+
+The report lists every dataset of the manifest with its receipt. An ingestion
+task that Nextflow ignores writes no receipt, so the report gives a failure
+reason for that dataset instead.
 
 Exits non-zero when a receipt records a failed round-trip check, which is what
-fails the pipeline run. Uses only the standard library.
+fails the pipeline run. A dataset with no receipt leaves the exit status at
+zero, because Nextflow publishes nothing from a failed task. Uses only the
+standard library.
 """
 
 from __future__ import annotations
@@ -16,6 +22,13 @@ import json
 import sys
 from typing import TYPE_CHECKING
 
+# An ignored task passes nothing to this script, so the reason is one fixed
+# text. The task log holds the error of the task.
+NO_RECEIPT_REASON = (
+    "The ingestion task failed on each attempt and wrote no receipt. "
+    "The trace file of the run gives the exit status of each attempt."
+)
+
 if TYPE_CHECKING:
     # For the shape only. This script stays runnable with the standard library
     # alone, so that a receipt can be read anywhere, not just in the image.
@@ -24,14 +37,43 @@ if TYPE_CHECKING:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("receipts", nargs="+")
+    p.add_argument("receipts", nargs="*")
+    p.add_argument(
+        "--manifest",
+        required=True,
+        help="the JSONL manifest of the run, one dataset per line",
+    )
     p.add_argument("--out", default="ingestion_report.json")
     args = p.parse_args()
+
+    with open(args.manifest) as fh:
+        records = [json.loads(line) for line in fh if line.strip()]
 
     receipts: list[Receipt] = []
     for path in args.receipts:
         with open(path) as fh:
             receipts.append(json.load(fh))
+
+    by_version_id = {r["dataset_version_id"]: r for r in receipts}
+    manifest_ids = {record["dataset_version_id"] for record in records}
+    for version_id in by_version_id:
+        if version_id not in manifest_ids:
+            raise ValueError(
+                f"the receipt of dataset {version_id} names a dataset that "
+                f"{args.manifest} does not list"
+            )
+    per_dataset = []
+    for record in records:
+        version_id = record["dataset_version_id"]
+        dataset = {
+            "dataset_version_id": version_id,
+            "dataset_id": record.get("dataset_id"),
+            "receipt": by_version_id.get(version_id),
+        }
+        if dataset["receipt"] is None:
+            dataset["failure_reason"] = NO_RECEIPT_REASON
+        per_dataset.append(dataset)
+    no_receipt = [d["dataset_version_id"] for d in per_dataset if d["receipt"] is None]
 
     # Not admitted is a normal outcome, so it is reported and not a failure.
     admitted = [r for r in receipts if r.get("admitted", True)]
@@ -43,7 +85,8 @@ def main() -> int:
 
     report = {
         "recipe": receipts[0]["recipe"] if receipts else None,
-        "datasets": len(receipts),
+        "datasets": len(records),
+        "no_receipt": no_receipt,
         "admitted": len(admitted),
         "not_admitted": len(rejected),
         "not_admitted_reasons": sorted(
@@ -88,7 +131,8 @@ def main() -> int:
         # such as ERCC spike-ins. The report gives a count and not the list,
         # because one dataset can drop many features.
         "datasets_with_dropped_var_features": len(dropped_var),
-        "receipts": receipts,
+        # One element for each dataset of the manifest, in manifest order.
+        "per_dataset": per_dataset,
     }
 
     with open(args.out, "w") as fh:
@@ -97,8 +141,9 @@ def main() -> int:
     src, out = report["source_bytes"], report["output_bytes"]
     ratio = (out / src) if src else 0
     print(
-        f"report: {report['datasets']} datasets seen, "
-        f"{report['admitted']} admitted, {report['not_admitted']} not admitted",
+        f"report: {report['datasets']} datasets in the manifest, "
+        f"{report['admitted']} admitted, {report['not_admitted']} not admitted, "
+        f"{len(no_receipt)} with no receipt",
         file=sys.stderr,
     )
     for reason in report["not_admitted_reasons"]:
@@ -127,6 +172,8 @@ def main() -> int:
         )
     for vid in report["check_failures"]:
         print(f"report: CHECK FAILED {vid}", file=sys.stderr)
+    for vid in no_receipt:
+        print(f"report: NO RECEIPT {vid}", file=sys.stderr)
 
     return 1 if failed else 0
 

@@ -86,6 +86,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The report script uses only the standard library, so its tests need
+      # no image and no Nextflow.
+      - name: Test the report script
+        run: python3 -m unittest discover -s tests
+
       # Nextflow needs a JRE, and nf-test needs one on PATH.
       - uses: actions/setup-java@v4
         with:
