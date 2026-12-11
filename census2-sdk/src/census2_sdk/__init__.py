@@ -22,7 +22,11 @@ has the columns that all selected stores hold. `uns["census2"]` has the sources,
 releases among them, the number of catalog rows for the organism, and the number of
 stores opened. The cell
 key `(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
-`<dataset_id>_<observation_joinid>`. When no cell matches, `get_anndata` returns None.
+`<dataset_id>_<observation_joinid>`.
+
+When no cell matches, `get_anndata` returns an AnnData with zero rows, and `get_obs`
+returns a DataFrame with zero rows. Both have the `obs` columns with their types. The
+AnnData also has the `var` of `get_var` and `uns["census2"]`.
 
 The stores hold only the counts. `layers=["normalized"]` adds the Census 1
 normalized values in `layers["normalized"]`, calculated on read.
@@ -73,12 +77,13 @@ import pyarrow as pa  # type: ignore[import-untyped]  # pyarrow has no types
 import scipy.sparse as sp
 import zarr
 from anndata.io import read_elem, sparse_dataset
+from census2_dataset_writer.store_format import MEASURED_COLUMN, OBS_COLUMNS, ColType
 
 from census2_sdk import catalog as _catalog
 from census2_sdk import normalize as _normalize
 from census2_sdk import release as _release
 from census2_sdk.catalog import CanonicalFilter, Filter, members, open_store, unrecorded
-from census2_sdk.gene_reference import MEASURED_COLUMN, ORGANISMS
+from census2_sdk.gene_reference import ORGANISMS
 
 __all__ = [
     "Census",
@@ -141,11 +146,18 @@ class Census:
         *,
         layers: Sequence[str] = (),
         max_workers: int = 1,
-    ) -> anndata.AnnData | None:
+    ) -> anndata.AnnData:
         """Return the selected cells of `organism` as one AnnData.
 
-        Return None when no cell matches, whether or not the catalog excluded
-        every store.
+        When no cell matches, the result has zero rows. It has the `obs` columns,
+        the `var` of `get_var`, each layer of `layers`, and `uns["census2"]`. If
+        the SDK opened stores, `obs` has the columns that all of them hold. If the
+        catalog excluded every store, `obs` has the columns of the store format,
+        which `OBS_COLUMNS` of the writer lists. `var` then comes from a call to
+        `get_var`.
+
+        The sources must hold a store of the organism. If they hold none, the call
+        raises ValueError, as `get_var` and `get_obs` do.
 
         `layers` names the layers to add next to the counts. The one layer is
         `normalized`, which the SDK calculates from the counts with the Census 1
@@ -174,16 +186,26 @@ class Census:
                 )
             )
         _check_var(parts, uris)
-        if not sum(part.n_obs for part in parts):
-            return None
-        # Zero-row parts stay in, so the obs schema is the columns that all
-        # opened stores hold.
-        result = anndata.concat(parts, join="inner")
-        if not result.obs_names.is_unique:
-            raise SourceConflict("the cell key is not unique across the result")
-        # Each part carries only the var index. The stores record one reference
-        # version and one index, so the first store supplies the var columns.
-        result.var = _read_var(records[0], bucket_clients)
+        if parts:
+            # Zero-row parts stay in, so the obs schema is the columns that all
+            # opened stores hold, also when no cell matches.
+            result = anndata.concat(parts, join="inner")
+            if not result.obs_names.is_unique:
+                raise SourceConflict("the cell key is not unique across the result")
+            # Each part carries only the var index. The stores record one reference
+            # version and one index, so the first store supplies the var columns.
+            result.var = _read_var(records[0], bucket_clients)
+        else:
+            # The catalog excluded every store. The counts are float32, as in the
+            # CxG schema and in an empty result of Census 1.
+            var = self.get_var(organism)
+            no_counts = sp.csr_matrix((0, len(var)), dtype=np.float32)
+            result = anndata.AnnData(
+                X=no_counts,
+                obs=_empty_obs(),
+                var=var,
+                layers={name: no_counts.copy() for name in layers},
+            )
         result.uns["census2"] = {
             "sources": self.sources,
             "releases": dict(self.releases),
@@ -199,18 +221,23 @@ class Census:
         *,
         column_names: Sequence[str] | None = None,
         max_workers: int = 1,
-    ) -> pd.DataFrame | None:
+    ) -> pd.DataFrame:
         """Return the `obs` of the selected cells of `organism`, without a read of `X`.
 
         The frame equals the `obs` of the result of `get_anndata` for the same
         filter. It has the same cells and the same index, and the SDK applies the
-        same checks. Return None when no cell matches.
+        same checks. When no cell matches, the frame has zero rows and the same
+        columns.
+
+        The sources must hold a store of the organism. If they hold none, the call
+        raises ValueError, as `get_anndata` does.
 
         `column_names` names the columns of the result, in that order. From each
         store, the SDK then reads only these columns, the filter columns,
         `dataset_id`, and `observation_joinid`. A store without a named column
         raises ValueError. Without `column_names`, the result has the columns that
-        all opened stores hold.
+        all opened stores hold. If the catalog excluded every store, the columns
+        are those of the store format, and a name outside them raises ValueError.
 
         `max_workers` has the same function as in `get_anndata`.
         """
@@ -229,8 +256,10 @@ class Census:
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             parts = list(pool.map(read, records))
-        if not sum(part.n_obs for part in parts):
-            return None
+        if not parts:
+            if not (self.catalog["organism"] == organism).any():
+                raise ValueError(f"the sources hold no store of {organism}")
+            return _empty_obs(column_names)
         # `anndata.concat` gives the frame the dtypes of the `get_anndata` result.
         result = cast("pd.DataFrame", anndata.concat(parts, join="inner").obs)
         if not result.index.is_unique:
@@ -468,6 +497,38 @@ def _read_obs(
     # index name that is also a column with other values, so the index has no name.
     obs.index = pd.Index(dataset_id + "_" + obs[key].astype(str)).rename(None)
     return obs[named], keep
+
+
+# The dtype that a read of a store gives the strings of `obs`.
+_STRING = pd.StringDtype(na_value=np.nan)
+
+
+def _empty_obs(column_names: Sequence[str] | None = None) -> pd.DataFrame:
+    """The `obs` of a result without a cell, for a query that opened no store.
+
+    The columns and their types come from `OBS_COLUMNS` of the writer, and the dtypes
+    are those that a read of a store gives. `column_names` names the columns of the
+    frame, as in `_read_obs`.
+    """
+    types = dict(OBS_COLUMNS)
+    named = list(types) if column_names is None else list(dict.fromkeys(column_names))
+    absent = sorted(set(named) - set(types))
+    if absent:
+        raise ValueError(f"obs has no column {absent}")
+    return pd.DataFrame(
+        {name: _empty_column(types[name]) for name in named},
+        index=pd.Index([], dtype=_STRING),
+    )
+
+
+def _empty_column(col_type: ColType) -> pd.api.extensions.ExtensionArray | np.ndarray:
+    """No value of one `obs` column, in the dtype that a read of a store gives."""
+    if col_type is ColType.CATEGORY:
+        return pd.Categorical([], categories=pd.Index([], dtype=_STRING))
+    if col_type is ColType.STRING:
+        return pd.array([], dtype=_STRING)
+    # The other types name their NumPy dtype.
+    return np.array([], dtype=col_type.value)
 
 
 def _open_row_store(

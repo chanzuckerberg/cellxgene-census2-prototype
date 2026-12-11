@@ -695,6 +695,20 @@ def test_harmonize_projects_obs_and_genes(refdata: Path) -> None:
     assert np.array_equal(x.toarray(), expected)
 
 
+def test_derived_obs_columns_take_their_types_from_the_list(
+    refdata: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`OBS_COLUMNS` is the one source of the type of a column that the writer adds."""
+    col_type = census2_dataset_writer.ColType
+    types = census2_dataset_writer._OBS_TYPES
+    assert types == dict(census2_dataset_writer.OBS_COLUMNS)
+    monkeypatch.setitem(types, "nnz", col_type.FLOAT64)
+    monkeypatch.setitem(types, "n_measured_vars", col_type.FLOAT64)
+    obs = census2_dataset_writer.harmonize(dataset(), refdata=refdata).obs
+    assert obs["nnz"].dtype == np.float64
+    assert obs["n_measured_vars"].dtype == np.float64
+
+
 def test_author_columns_are_dropped_and_reported(tmp_path: Path) -> None:
     """A name with a `/` would fail the Zarr write. It is not stored."""
     source = tmp_path / "source.h5ad"

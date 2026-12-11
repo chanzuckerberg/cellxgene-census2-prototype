@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import anndata as ad
 import build_catalog
+import census2_dataset_writer
 import numpy as np
 import pandas as pd
 import pytest
@@ -28,7 +29,7 @@ from harness.compare_stacks import (
     run_one,
 )
 from harness.corpus import BoundQuery
-from harness.sdk_adapter import NoCells, Unsupported, answer, clauses, translate
+from harness.sdk_adapter import Unsupported, answer, clauses, translate
 from scipy import sparse
 from test_sdk import REFERENCE_IDS, STORES, make_store, reference_var, write_one
 
@@ -90,23 +91,29 @@ def test_restrict_genes_keeps_var_and_layer_columns_aligned() -> None:
     assert kept.toarray().tolist() == [[1, 3], [0, 6]]
 
 
-def test_owner_names_the_task_that_removes_a_finding() -> None:
+def test_owner_names_the_component_that_removes_a_finding() -> None:
     assert (
         owner(Finding("column-set", "obs.raw_sum", "present on left only"), set())[0]
-        == "4.5"
+        == "writer harmonization"
     )
     assert (
         owner(Finding("column-set", "obs.leiden", "present on right only"), set())[0]
-        == "4.4"
+        == "writer obs columns"
     )
     assert (
         owner(Finding("column-set", "X.normalized", "present on left only"), set())[0]
-        == "4.13"
+        == "normalized layer"
     )
     tissue = Finding("strict-subset", "obs", "right is a strict subset")
-    assert owner(tissue, {"tissue_general_ontology_term_id", "dataset_id"})[0] == "4.5"
-    assert owner(Finding("value", "X.raw", "cell x gene"), set())[0] == "6.2"
-    assert owner(Finding("value", "obs.donor_id", "identity x"), set())[0] == "6.2"
+    assert (
+        owner(tissue, {"tissue_general_ontology_term_id", "dataset_id"})[0]
+        == "writer harmonization"
+    )
+    assert owner(Finding("value", "X.raw", "cell x gene"), set())[0] == "harness triage"
+    assert (
+        owner(Finding("value", "obs.donor_id", "identity x"), set())[0]
+        == "harness triage"
+    )
 
 
 def test_clauses_split_outside_quotes_and_brackets() -> None:
@@ -144,13 +151,6 @@ QUERY = BoundQuery(
 )
 
 
-class Empty:
-    def get_anndata(
-        self, organism: str, obs_filter: object, layers: object = ()
-    ) -> None:
-        return None
-
-
 def test_answer_lets_an_sdk_defect_fail_the_run() -> None:
     class Broken:
         def get_anndata(
@@ -163,8 +163,6 @@ def test_answer_lets_an_sdk_defect_fail_the_run() -> None:
     unindexed = replace(QUERY, obs_filter="is_primary_data == True")
     with pytest.raises(Unsupported, match="not a catalog column"):
         answer(unindexed, cast("census2_sdk.Census", Broken()), ["d1"], PINS)
-    with pytest.raises(NoCells):
-        answer(QUERY, cast("census2_sdk.Census", Empty()), ["d1"], PINS)
 
 
 def _run_one(
@@ -185,19 +183,6 @@ def _run_one(
         {"census_data/homo_sapiens": PINS},
         {"census_data/homo_sapiens": {"dataset_ids": list(clamp)}},
     )
-
-
-@pytest.mark.parametrize(("census1_rows", "status"), [(2, "fail"), (0, "vacuous")])
-def test_run_one_records_an_empty_sdk_result(
-    tmp_path: pathlib.Path, census1_rows: int, status: str
-) -> None:
-    query = replace(QUERY, obs_filter="tissue_general == 'lung'")
-    census1 = {"obs.dataset_id.offsets": np.arange(census1_rows + 1, dtype=np.uint64)}
-    record = _run_one(tmp_path, query, Empty(), census1)
-    assert record["status"] == status
-    assert record["cells"] == {"census1": census1_rows, "sdk": 0}
-    assert {"seconds", "notes", "findings"} <= record.keys()
-    assert [f["owner"] for f in record["findings"]] == (["4.5"] if census1_rows else [])
 
 
 def _adata(genes: list[str]) -> ad.AnnData:
@@ -329,18 +314,18 @@ def test_run_one_names_the_owner_of_an_unsupported_query(
 ) -> None:
     """A numeric clause waits for the filter interface. Triage takes any other reason."""
     numeric = replace(QUERY, obs_filter="nnz >= 500")
-    record = _run_one(tmp_path, numeric, Empty(), {})
-    assert (record["status"], record["owner"]) == ("unsupported", "6.7")
+    record = _run_one(tmp_path, numeric, object(), {})
+    assert (record["status"], record["owner"]) == ("unsupported", "filter interface")
     spatial = replace(QUERY, modality="census_spatial_sequencing")
     record = run_one(
         spatial,
         tmp_path,
-        cast("census2_sdk.Census", Empty()),
+        cast("census2_sdk.Census", object()),
         {"d1"},
         {"census_spatial_sequencing/homo_sapiens": PINS},
         {"census_spatial_sequencing/homo_sapiens": {"dataset_ids": ["d1"]}},
     )
-    assert (record["status"], record["owner"]) == ("unsupported", "6.2")
+    assert (record["status"], record["owner"]) == ("unsupported", "harness triage")
     assert "no spatial experiment" in record["reason"]
 
 
@@ -382,8 +367,100 @@ def test_answer_reads_obs_through_get_obs(stores: pathlib.Path) -> None:
     assert arrays.keys() == want.keys()
     for name, array in want.items():
         assert np.array_equal(arrays[name], array), name
-    with pytest.raises(NoCells):
-        answer(replace(OBS_QUERY, obs_filter="tissue == 'brain'"), census, LUNG, PINS)
+    # No store holds a brain cell. The empty answer has the same columns and types.
+    brain = replace(OBS_QUERY, obs_filter="tissue == 'brain'")
+    arrays, notes = answer(brain, census, LUNG, PINS)
+    assert notes == [] and len(arrays["obs.dataset_id.offsets"]) == 1
+    assert {k: v.dtype for k, v in arrays.items()} == {
+        k: v.dtype for k, v in want.items()
+    }
+
+
+def _lung_cells(census: census2_sdk.Census, sdk: Arrays) -> Arrays:
+    return canonicalize_anndata(census.get_anndata("homo_sapiens", {"tissue": "lung"}))
+
+
+def _same(census: census2_sdk.Census, sdk: Arrays) -> Arrays:
+    return dict(sdk)
+
+
+def _one_more_column(census: census2_sdk.Census, sdk: Arrays) -> Arrays:
+    return {**sdk, "obs.soma_extra": np.array([], dtype=np.int64)}
+
+
+def _another_type(census: census2_sdk.Census, sdk: Arrays) -> Arrays:
+    return {**sdk, "obs.is_primary_data": np.array([], dtype=np.int64)}
+
+
+@pytest.mark.parametrize(
+    ("obs_filter", "row_owner"),
+    [
+        # The catalog excludes every store.
+        ("tissue == 'brain'", "harness triage"),
+        # The stores open, and no cell matches.
+        ("tissue_general == 'lung'", "writer harmonization"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("census1_form", "status", "kinds"),
+    [
+        (_lung_cells, "fail", ["strict-subset"]),
+        (_same, "vacuous", []),
+        (_one_more_column, "fail", ["column-set"]),
+        (_another_type, "fail", ["dtype"]),
+    ],
+)
+def test_run_one_compares_an_empty_sdk_result(
+    tmp_path: pathlib.Path,
+    stores: pathlib.Path,
+    obs_filter: str,
+    row_owner: str,
+    census1_form: Callable[[census2_sdk.Census, Arrays], Arrays],
+    status: str,
+    kinds: list[str],
+) -> None:
+    """The driver compares an SDK result without a cell as it compares any result.
+
+    Census 1 cells fail the query. Two empty results are vacuous only when their
+    columns and types agree.
+    """
+    census = census2_sdk.open_census([stores / "catalog.parquet"])
+    query = replace(QUERY, obs_filter=obs_filter)
+    sdk, _ = answer(query, census, list(STORES), PINS)
+    assert len(sdk["obs.dataset_id.offsets"]) == 1
+    census1 = census1_form(census, sdk)
+    record = _run_one(tmp_path, query, census, census1, list(STORES))
+    assert record["status"] == status
+    rows = len(census1["obs.dataset_id.offsets"]) - 1
+    assert record["cells"] == {"census1": rows, "sdk": 0}
+    assert [f["kind"] for f in record["findings"]] == kinds
+    owners = [f["owner"] for f in record["findings"] if f["where"] == "obs"]
+    assert owners == ([row_owner] if rows else [])
+
+
+def test_an_empty_answer_has_the_canonical_types_of_the_store_format(
+    stores: pathlib.Path,
+) -> None:
+    """With no store opened, the answer has each `obs` column in its canonical type.
+
+    A recorded Census 1 result without a cell holds the same columns in the same types.
+    It also holds `soma_joinid`, which the driver removes.
+    """
+    census = census2_sdk.open_census([stores / "catalog.parquet"])
+    query = replace(QUERY, obs_filter="tissue == 'brain'", layers=("raw", "normalized"))
+    arrays, _ = answer(query, census, list(STORES), PINS)
+    got = {k: str(v.dtype) for k, v in arrays.items() if k.startswith("obs.")}
+    want: dict[str, str] = {}
+    col_type = census2_dataset_writer.ColType
+    for name, kind in census2_dataset_writer.OBS_COLUMNS:
+        if kind in (col_type.CATEGORY, col_type.STRING):
+            want[f"obs.{name}.offsets"], want[f"obs.{name}.bytes"] = "uint64", "uint8"
+        else:
+            want[f"obs.{name}"] = kind.value
+    assert got == want
+    for layer in ("raw", "normalized"):
+        assert arrays[f"X.{layer}.data"].dtype == np.float32
+        assert list(arrays[f"X.{layer}.shape"]) == [0, len(REFERENCE_IDS)]
 
 
 @pytest.mark.parametrize(("dropped", "status"), [(0, "pass"), (1, "fail")])

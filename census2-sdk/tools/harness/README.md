@@ -11,7 +11,7 @@ the stack under test. This directory holds the harness pieces that the SDK's run
 | `canonical.py` | The canonical result form: rows by identity, decoded categoricals, sorted CSR, `.npy` parts, a digest |
 | `comparator.py` | The diff between two canonical results. Its corruption suite is `tests/test_harness.py` |
 | `sdk_adapter.py` | Answers a bound query through the Census 2 SDK, or names why the SDK cannot |
-| `compare_stacks.py` | Runs the corpus through the SDK, compares with the recorded Census 1 answers, and names the task that owns each finding |
+| `compare_stacks.py` | Runs the corpus through the SDK, compares with the recorded Census 1 answers, and names the component that owns each finding |
 
 Not in this repository: the fixture reader over converted TileDB data (`zarr_adapter.py`,
 `make_fixtures.py`, and the fixture driver of the same name as `compare_stacks.py`), the
@@ -121,8 +121,8 @@ The driver prints one line for each query:
 | --- | --- |
 | `pass` | No finding, other than the expected differences below |
 | `fail` | At least one other finding. The first five follow the line. |
-| `vacuous` | Neither side holds a cell. For a `get_var` query, neither side holds a gene. For a presence query, neither side holds a dataset. The findings stay on record. |
-| `unsupported` | The SDK cannot express the query. The line names the reason and the task that adds what the query needs. An unsupported query does not fail the run. |
+| `vacuous` | Both results have zero cells, and each finding is an expected difference. For a `get_var` query, neither side holds a gene. For a presence query, neither side holds a dataset. The expected differences stay on record. |
+| `unsupported` | The SDK cannot express the query. The line names the reason and the component that adds what the query needs. An unsupported query does not fail the run. |
 | `skip` | The catalog holds no store of the experiment's clamp sample |
 
 The adapter translates equality and membership clauses into the SDK's filter mapping and
@@ -131,6 +131,10 @@ that the oracle runner asks Census 1 for. A `get_var` query has no clamp, as in 
 runner. The SDK has no var filter, so the adapter applies a var filter of one equality or
 membership clause to the result after the read. A numeric or `!=` clause and a column
 that the catalog does not index are unsupported.
+
+When a query selects no cell, each stack returns a result with zero rows. The driver
+compares the two results as it compares any other pair. Thus a column or a type that only
+one side holds fails the query.
 
 A presence query has no clamp either, so the SDK's `get_presence_matrix` opens every store
 of the organism. The adapter reads 32 stores at the same time (`PRESENCE_WORKERS`). The
@@ -147,7 +151,7 @@ while the gene sets differ. The driver thus restricts both sides to the shared g
 Census 1 gene that the SDK does not hold fails the query. In a presence result, a gene
 that only the SDK holds has no Census 1 column. The driver thus requires that no dataset
 measured such a gene, and a measured value in it fails the query. The recorded run finds
-no such gene. Each finding names the task that owns it (the `OWNERS` table in
+no such gene. Each finding names the component that owns it (the `OWNERS` table in
 `compare_stacks.py`).
 
 ### Expected differences

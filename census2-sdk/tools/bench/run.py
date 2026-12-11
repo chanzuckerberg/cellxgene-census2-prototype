@@ -35,7 +35,6 @@ from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
-import anndata
 import pandas as pd
 import zarr
 import zarr.storage
@@ -274,7 +273,7 @@ def run(
                 census.catalog, ORGANISM, _catalog.canonicalize(obs_filter)
             )
         )
-        record["cells"] = int(adata.n_obs) if isinstance(adata, anndata.AnnData) else 0
+        record["cells"] = int(adata.n_obs)
     else:
         read: Callable[[str], int] = {
             "open": open_only,
