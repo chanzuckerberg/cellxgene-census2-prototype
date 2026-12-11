@@ -370,7 +370,8 @@ def test_empty_result_when_the_catalog_excludes_every_store(
     """The result has zero rows, the `obs` columns of the store format, and `var`."""
     census = census2_sdk.open_census([corpus["catalog"]])
     var = census.get_var("homo_sapiens")
-    monkeypatch.setattr(census2_sdk, "_read_store", None)  # no store opens for cells
+    # The SDK opens no store for cells.
+    monkeypatch.setattr(census2_sdk, "_read_store", None)
     result = census.get_anndata("homo_sapiens", {"tissue": "brain"})
     assert result.shape == (0, len(REFERENCE_IDS))
     assert list(result.obs.columns) == OBS_NAMES
@@ -1208,7 +1209,7 @@ def test_get_obs_returns_no_cell_and_applies_the_checks(
         pd.testing.assert_frame_equal(obs, cast("pd.DataFrame", result.obs))
     # The catalog excludes every store, so the names come from the store format.
     brain = {"tissue": "brain"}
-    columns = ["sex", "dataset_id", "sex"]  # a repeated name counts once
+    columns = ["sex", "dataset_id", "sex"]  # A repeated name counts once.
     obs = census.get_obs("homo_sapiens", brain, column_names=columns)
     assert list(obs.columns) == ["sex", "dataset_id"] and len(obs) == 0
     with pytest.raises(ValueError, match=r"obs has no column \['leiden'\]"):
