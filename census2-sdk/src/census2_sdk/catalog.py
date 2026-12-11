@@ -143,7 +143,7 @@ def open_store(
 
     The open names Zarr v3, the format of each dataset store. zarr then reads
     `zarr.json` only. With no format named, zarr also asks for the three metadata
-    files of Zarr v2, and each of them is one more request to the bucket.
+    files of Zarr v2. Each of them is one more request to the bucket.
     """
     if is_remote(uri):
         bucket, path = split_remote(str(uri)) or (str(uri), "")
