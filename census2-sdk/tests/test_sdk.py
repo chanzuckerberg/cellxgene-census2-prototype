@@ -21,6 +21,8 @@ import pytest
 import scipy.sparse as sp
 import zarr
 from anndata.io import read_elem, write_elem
+from zarr.abc.store import ByteRequest
+from zarr.core.buffer import Buffer, BufferPrototype
 
 import census2_sdk
 from census2_sdk import catalog
@@ -324,6 +326,34 @@ def test_stores_in_one_bucket_share_one_client(
         cast("pd.DataFrame", remote.obs), cast("pd.DataFrame", local.obs)
     )
     assert np.array_equal(X(remote).toarray(), X(local).toarray())
+
+
+class RecordingStore(zarr.storage.WrapperStore[zarr.storage.LocalStore]):
+    """A store that records the key of each object that zarr asks for."""
+
+    def __init__(self, store: zarr.storage.LocalStore) -> None:
+        super().__init__(store)
+        self.asked: list[str] = []
+
+    async def get(
+        self,
+        key: str,
+        prototype: BufferPrototype,
+        byte_range: ByteRequest | None = None,
+    ) -> Buffer | None:
+        self.asked.append(key)
+        return await self._store.get(key, prototype, byte_range)
+
+
+def test_open_store_asks_for_zarr_v3_metadata_only(corpus: dict[str, Path]) -> None:
+    # A local store stands in for the obstore client of the bucket. `open_store`
+    # names Zarr v3, so zarr asks for `zarr.json` and for no Zarr v2 metadata file.
+    name = min(Path(uri).name for uri in corpus["prefix"].glob("*.zarr"))
+    store = RecordingStore(zarr.storage.LocalStore(corpus["root"], read_only=True))
+    group = catalog.open_store(f"s3://bucket/out/{name}", {"s3://bucket": store})
+    assert "obs" in group
+    assert store.asked == [f"out/{name}/zarr.json"]
+    assert catalog.ZARR_FORMAT == census2_dataset_writer.ZARR_FORMAT
 
 
 @pytest.mark.parametrize(
