@@ -135,7 +135,6 @@ QUERY = BoundQuery(
     accessor="get_anndata",
     modality="census_data",
     experiment="homo_sapiens",
-    relied_on_by=("6",),
     obs_filter="cell_type_ontology_term_id == 'CL:0000897'",
     var_filter=None,
     layers=("raw",),
