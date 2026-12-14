@@ -7,7 +7,7 @@ on:
     branches: [main]
     paths:
       - "census2-sdk/**"
-      # The SDK depends on the writer, which defines the store format.
+      # The tests and the tools of the SDK import the writer.
       - "census2-dataset-writer/**"
       - ".github/workflows/census2-sdk.yml"
       # The lint job reads the rule and the version range of this file, through
@@ -17,7 +17,7 @@ on:
   pull_request:
     paths:
       - "census2-sdk/**"
-      # The SDK depends on the writer, which defines the store format.
+      # The tests and the tools of the SDK import the writer.
       - "census2-dataset-writer/**"
       - ".github/workflows/census2-sdk.yml"
       # The lint job reads the rule and the version range of this file, through
@@ -60,9 +60,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Not editable: the tests then run against the installed package. The SDK
-      # depends on census2-dataset-writer, and no package index holds the writer,
-      # so the command names the writer's directory in this checkout.
+      # Not editable: the tests then run against the installed package. The tests
+      # and the tools import census2-dataset-writer, and no package index holds the
+      # writer, so the command names the writer's directory in this checkout.
       - name: Install
         run: pip install ../census2-dataset-writer '.[dev,s3]'
 

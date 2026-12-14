@@ -1,11 +1,12 @@
-# Dependencies, plus the census2-dataset-writer package.
+# Dependencies, plus the census2-dataset-writer package and the census2-sdk
+# package, which defines the store format that the writer imports.
 #
 # The pipeline's own scripts ship as Nextflow module binaries, so an edit to
 # them needs no rebuild. The data model lives in this image. A change to
 # census2-dataset-writer therefore needs a rebuild, and for HealthOmics a push
 # under a new tag.
 #
-# Build from the repository root: the context has to include the package.
+# Build from the repository root: the context has to include both packages.
 #   docker build -t census2-bulk-ingest:dev -f bulk-ingest-nf/docker/Dockerfile .
 #
 # HealthOmics does not support ARM containers. Build linux/amd64 for ECR:
@@ -39,28 +40,38 @@ RUN set -eux; \
 #
 # pip cannot install only a project's dependencies, so this stages the metadata
 # beside an empty module, installs that, and replaces it below. The dependency
-# set therefore stays declared in one place.
+# set therefore stays declared in the `pyproject.toml` of each package.
 #
 # The image therefore takes whatever satisfies the package's ranges at build
 # time. The range that matters is anndata <0.14, and every receipt records the
 # versions that wrote a store. Generate a lock file if a rebuild ever has to
 # resolve identically.
+#
+# The writer depends on census2-sdk, and no package index holds the SDK, so both
+# packages are staged and the install command names both directories.
 COPY census2-dataset-writer/pyproject.toml census2-dataset-writer/README.md \
      /src/census2-dataset-writer/
+COPY census2-sdk/pyproject.toml census2-sdk/README.md /src/census2-sdk/
 RUN mkdir -p /src/census2-dataset-writer/src/census2_dataset_writer \
+             /src/census2-sdk/src/census2_sdk \
  && touch /src/census2-dataset-writer/src/census2_dataset_writer/__init__.py \
- && pip install --no-cache-dir '/src/census2-dataset-writer[s3]'
+          /src/census2-sdk/src/census2_sdk/__init__.py \
+ && pip install --no-cache-dir /src/census2-sdk '/src/census2-dataset-writer[s3]'
 
-# The real source, replacing the empty module. --no-deps because everything it
-# needs is installed above, so editing the package rebuilds one small layer and
-# downloads nothing.
+# The real sources, replacing the empty modules. --no-deps because everything
+# they need is installed above, so editing a package rebuilds one small layer
+# and downloads nothing. Only the package of the SDK goes in: its tools and
+# tests stay out of the image.
+COPY census2-sdk/src /src/census2-sdk/src
 COPY census2-dataset-writer /src/census2-dataset-writer
-RUN pip install --no-cache-dir --no-deps --force-reinstall /src/census2-dataset-writer
+RUN pip install --no-cache-dir --no-deps --force-reinstall \
+        /src/census2-sdk /src/census2-dataset-writer
 
 # Fail fast if the import surface the pipeline relies on is missing. Keep this
 # list matched to what census2_dataset_writer and cxg-ingest.py import.
 RUN python -c "\
 import census2_dataset_writer, anndata, zarr, h5py, scipy, numpy, pandas, dask; \
+import census2_sdk.store_format, pyarrow; \
 import obstore, obstore.store; \
 import cellxgene_ontology_guide; \
 import importlib.metadata as md; \

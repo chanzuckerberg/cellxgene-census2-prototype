@@ -31,8 +31,8 @@ counts, for each gene of a written store, the cells with a nonzero count.
 `load_config(path)`
 returns the configuration mapping. `provenance(config)` returns the part of a
 receipt that this module knows. `as_store(dest)` adapts a remote URL for zarr,
-which ships no S3 client. `census2_dataset_writer.store_format` names what a
-store holds beyond AnnData-Zarr, for the writer and for a reader of a store.
+which ships no S3 client. `census2_sdk.store_format` names what a store holds
+beyond AnnData-Zarr. The writer imports that module and re-exports its names.
 
 Decisions
 ---------
@@ -100,8 +100,8 @@ Summary record
 Every store holds a summary record: a small JSON object in the attributes of
 the store's root Zarr group. It holds the facts about the store that a catalog
 needs and that the store does not otherwise hold: the dataset's identifiers and
-the version of the gene reference. `store_format` defines the record, where it
-is, and its check.
+the version of the gene reference. `census2_sdk.store_format` defines the
+record, where it is, and its check.
 `build` also adds `dataset_id` to `obs`, as the first column, so that a cell
 keeps its dataset when stores are concatenated.
 
@@ -167,25 +167,24 @@ import scipy.sparse as sp
 import zarr
 from anndata.experimental import read_elem_lazy
 from anndata.io import read_elem
+
+# The store format of the SDK, re-exported, so a caller writes census2_dataset_writer.X.
+from census2_sdk.store_format import DATASET_ID_COLUMN as DATASET_ID_COLUMN
+from census2_sdk.store_format import DERIVED_OBS_COLUMNS as DERIVED_OBS_COLUMNS
+from census2_sdk.store_format import GENE_NNZ_VERSION as GENE_NNZ_VERSION
+from census2_sdk.store_format import MEASURED_COLUMN as MEASURED_COLUMN
+from census2_sdk.store_format import OBS_COLUMNS as OBS_COLUMNS
+from census2_sdk.store_format import SUMMARY_KEY as SUMMARY_KEY
+from census2_sdk.store_format import SUMMARY_NAMESPACE as SUMMARY_NAMESPACE
+from census2_sdk.store_format import SUMMARY_VERSION as SUMMARY_VERSION
+from census2_sdk.store_format import ColType as ColType
+from census2_sdk.store_format import SummaryRecord as SummaryRecord
+from census2_sdk.store_format import SummaryRecordError as SummaryRecordError
+from census2_sdk.store_format import gene_nnz_name as gene_nnz_name
+from census2_sdk.store_format import validate_summary as validate_summary
 from zarr.abc.store import Store
 
 from . import assays, genes, tissues
-from . import store_format as store_format  # a public module; callers name it
-
-# The store format, re-exported, so a caller writes census2_dataset_writer.X.
-from .store_format import DATASET_ID_COLUMN as DATASET_ID_COLUMN
-from .store_format import DERIVED_OBS_COLUMNS as DERIVED_OBS_COLUMNS
-from .store_format import GENE_NNZ_VERSION as GENE_NNZ_VERSION
-from .store_format import MEASURED_COLUMN as MEASURED_COLUMN
-from .store_format import OBS_COLUMNS as OBS_COLUMNS
-from .store_format import SUMMARY_KEY as SUMMARY_KEY
-from .store_format import SUMMARY_NAMESPACE as SUMMARY_NAMESPACE
-from .store_format import SUMMARY_VERSION as SUMMARY_VERSION
-from .store_format import ColType as ColType
-from .store_format import SummaryRecord as SummaryRecord
-from .store_format import SummaryRecordError as SummaryRecordError
-from .store_format import gene_nnz_name as gene_nnz_name
-from .store_format import validate_summary as validate_summary
 
 if TYPE_CHECKING:  # these are only ever types here, never constructed
     import numpy.typing as npt
@@ -1084,7 +1083,7 @@ def gene_nnz(dest: StoreLike | zarr.Group) -> npt.NDArray[np.int64]:
     the explicit zeros before it counts.
 
     The result is in `var` order. A caller saves it with `numpy.save` next to
-    the store, under the name that `store_format.gene_nnz_name` gives.
+    the store, under the name that `gene_nnz_name` gives.
     """
     root = (
         dest

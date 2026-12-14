@@ -13,24 +13,23 @@ This file records the sharp edges of the code, and the scaffolding that the writ
 - The catalog holds no numeric ranges and the filter accepts no numeric column. The stores hold no
   `raw_sum`, `nnz`, or the other three columns of design 2.1.
 
-## The writer dependency
+## The store format and the writer
 
-The SDK depends on `census2-dataset-writer` and imports its `store_format` module, which defines the
-store format. The writer does not import the SDK. No package index holds the two packages. Thus the
-dependency in `pyproject.toml` is the bare name, and each install command names the writer's
-directory too. A command that names only the SDK makes `pip` search the index for the writer, and
-that search finds no package today.
+`census2_sdk.store_format` defines the store format: the `obs` columns, the `measured` column, the
+summary record, and the name of the per-gene nnz file. The module imports only the standard library.
+`census2-dataset-writer` depends on the SDK and imports this module. The SDK package does not import
+the writer, so an SDK install takes neither the writer nor its additional requirements, such as
+dask and the pinned `cellxgene-ontology-guide`.
 
-An import of `store_format` runs the writer's `__init__.py`, which imports dask, h5py, and the other
-dependencies of the writer. anndata imports most of them already, so `import census2_sdk` takes
-about 0.04 s more than its 1.05 s. An SDK install also takes the writer's dependency ranges, such as
-`scipy>=1.18` and the pinned `cellxgene-ontology-guide`.
+The tools and the tests of the SDK import the writer. No package index holds the two packages, so
+an install for development names both directories.
 
 ## The catalog builder
 
-`tools/build_catalog.py` imports `census2-dataset-writer`, which defines the summary record, reads
-it, and checks its fields with `read_summary`. The builder thus shares one definition of the record
-with the writer. The SDK package depends on the writer too (see "The writer dependency").
+`tools/build_catalog.py` imports `census2-dataset-writer`. It reads the summary record of each store
+with the writer's `read_summary`, which also checks the fields of the record.
+`census2_sdk.store_format` defines the record, so the builder, the writer, and the SDK share one
+definition.
 
 ## The cell counts
 
@@ -57,10 +56,9 @@ from that content, so they agree also when the catalog changes later. The live c
 
 ## The release builder
 
-`tools/build_release.py` imports the SDK and `census2-dataset-writer`. The SDK defines the manifest
-in `census2_sdk.release`. The writer defines the name of the `measured` column and the name of the
-per-gene nnz file. The SDK imports the writer's `store_format` module. The writer does not import
-the SDK, and neither imports the release builder.
+`tools/build_release.py` imports the SDK only. The SDK defines the manifest in `census2_sdk.release`,
+and it defines the name of the `measured` column and the name of the per-gene nnz file in
+`census2_sdk.store_format`. The SDK package and the writer do not import the release builder.
 
 The snapshot is the content that the builder read with `catalog.read`, and not a frame that pandas
 writes again. Thus the snapshot equals the live catalog, and the presence stores and the manifest

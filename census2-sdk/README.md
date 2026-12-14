@@ -10,12 +10,13 @@ grammar, the per-chunk index, and private sources are later work.
 ## Install
 
 ```bash
-pip install ./census2-dataset-writer ./census2-sdk          # local catalog over local stores
-pip install ./census2-dataset-writer './census2-sdk[s3]'    # also read stores and catalogs on S3
+pip install ./census2-sdk          # local catalog over local stores
+pip install './census2-sdk[s3]'    # also read stores and catalogs on S3
 ```
 
-The SDK depends on `census2-dataset-writer`, which defines the store format. No package index holds
-the two packages, so each install command names both directories of a checkout of this repository.
+The SDK defines the store format in `census2_sdk.store_format`, and `census2-dataset-writer` depends
+on the SDK for it. The SDK package needs no other package of this repository. The tools and the
+tests of the SDK import the writer (see "Develop").
 
 zarr ships no S3 client. The `s3` extra adds `obstore`, and the SDK uses it only for a remote URI.
 
@@ -130,7 +131,7 @@ The result holds:
 When no cell matches, `get_anndata` returns an AnnData with zero rows, as Census 1 does. The result
 has the `obs` columns with their types, the `var` above, each layer of `layers`, and
 `uns["census2"]`. If the catalog excluded every store, the SDK opens no store for cells. The `obs`
-columns then come from the store format (`OBS_COLUMNS` of `census2-dataset-writer`), and the count
+columns then come from the store format (`OBS_COLUMNS` of `census2_sdk.store_format`), and the count
 of stores opened is 0.
 
 The sources must hold a store of the organism. If they hold none, `get_anndata` and `get_obs` raise
@@ -287,10 +288,9 @@ pytest
 mypy
 ```
 
-The SDK imports the `obs` columns and the name of the `measured` column from the writer's
-`store_format` module. The catalog builder in `tools/` imports the writer for the summary record:
-its type, its location in the store, and the check of its fields. The release builder imports it
-for the name of the per-gene nnz file.
+The tools and the tests need the writer, so the command names its directory. The catalog builder in
+`tools/` imports the writer to read the summary record of a store and to check its fields, and the
+tests write their stores with the writer.
 
 Run both from this directory. `pytest` and `mypy` read their settings from `pyproject.toml` here. The tests write
 small stores to a temporary directory and need no network and no credentials. Lint and format with the ruff commands of the root `AGENTS.md`
