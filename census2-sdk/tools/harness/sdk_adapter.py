@@ -46,10 +46,6 @@ class Unsupported(Exception):
     """The SDK cannot express this query. The message names the reason."""
 
 
-class NoCells(Exception):
-    """The SDK selected no cell, so `get_anndata` or `get_obs` returned None."""
-
-
 def _values(text: str) -> list[str]:
     try:
         value = ast.literal_eval(text)
@@ -162,13 +158,9 @@ def answer(
         # The oracle runner asks Census 1 for the same columns.
         columns = ["dataset_id", "observation_joinid", *query.obs_columns]
         obs = census.get_obs(organism, obs_filter, column_names=columns)
-        if obs is None:
-            raise NoCells("the SDK selected no cell")
         return canonicalize_frame("obs", obs), []
     layers = [name for name in query.layers if name != "raw"]
     adata = census.get_anndata(organism, obs_filter, layers=layers)
-    if adata is None:
-        raise NoCells("the SDK selected no cell")
 
     notes = []
     if query.var_filter:

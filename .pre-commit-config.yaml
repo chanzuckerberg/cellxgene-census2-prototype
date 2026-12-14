@@ -21,12 +21,13 @@ repos:
         name: mypy (census2-sdk)
         entry: sh -c 'cd census2-sdk && mypy'
         language: system
-        # The SDK tools import the writer.
+        # The tests and the tools of the SDK import the writer.
         files: ^(census2-sdk|census2-dataset-writer)/
         pass_filenames: false
       - id: mypy-census2-dataset-writer
         name: mypy (census2-dataset-writer)
         entry: sh -c 'cd census2-dataset-writer && mypy'
         language: system
-        files: ^census2-dataset-writer/
+        # The writer imports the store format of the SDK.
+        files: ^(census2-sdk|census2-dataset-writer)/
         pass_filenames: false

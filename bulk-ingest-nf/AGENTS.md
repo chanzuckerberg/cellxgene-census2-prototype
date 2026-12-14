@@ -224,9 +224,10 @@ runs on Linux. Re-run before investigating.
 
 ## Sharp edges: dependency tooling
 
-The dependency set is declared once, in `census2-dataset-writer/pyproject.toml`. pip cannot install
-only a project's dependencies, so the image stages that file beside an empty module, installs it,
-and a later layer replaces the module with the real source. Docker then reuses the large dependency
+The dependency set is declared in `census2-dataset-writer/pyproject.toml` and, for the SDK that the
+writer depends on, in `census2-sdk/pyproject.toml`. pip cannot install only a project's
+dependencies, so the image stages each file beside an empty module, installs both, and a later layer
+replaces the modules with the real source. Docker then reuses the large dependency
 layer when only the package source changes. Nothing pins an exact version; the bound that matters
 is `anndata<0.14`, and every receipt records what wrote a store.
 

@@ -13,11 +13,13 @@ record: the reasoning, the memory contract, and the constraints on new harmoniza
 ## Install
 
 ```bash
-pip install ./census2-dataset-writer          # local h5ad to a local store
-pip install './census2-dataset-writer[s3]'    # also write to object storage
+pip install ./census2-sdk ./census2-dataset-writer          # local h5ad to a local store
+pip install ./census2-sdk './census2-dataset-writer[s3]'    # also write to object storage
 ```
 
-The `s3` extra is unnecessary for a local conversion.
+The writer depends on `census2-sdk`, which defines the store format. No package index holds the two
+packages, so each install command names both directories of a checkout of this repository. The `s3`
+extra is unnecessary for a local conversion.
 
 ## Use
 
@@ -96,10 +98,10 @@ reuse one store.
 
 A store's `obs` holds a fixed set of columns in a fixed order. These are `dataset_id`, 18 CxG
 columns that Census 1 copies, the `tissue_general` pair, and five statistics of the counts.
-`store_format.OBS_COLUMNS` lists them, each with its `ColType`.
+`census2_sdk.store_format.OBS_COLUMNS` lists them, each with its `ColType`.
 
 - The index of `obs` is the `observation_joinid` of each cell, as plain strings, and its name is
-  `store_format.OBS_INDEX`. It is the one string array that a store holds for each cell, so `obs`
+  `census2_sdk.store_format.OBS_INDEX`. It is the one string array that a store holds for each cell, so `obs`
   has no `observation_joinid` column. A store holds no source cell name, such as a barcode, and
   the source h5ad keeps it. `anndata.read_zarr` gives the `observation_joinid` as `obs_names`.
 - Each column has a fixed type. `is_primary_data` is `bool`. `nnz` and `n_measured_vars` are
@@ -198,7 +200,7 @@ np.save(census2_dataset_writer.gene_nnz_name(dataset_version_id), nnz)
 ```
 
 A caller saves the array as one `.npy` file next to the store (design 3.4). The file is not part of
-the store. `store_format.gene_nnz_name` gives its name, `<dataset_version_id>.gene_nnz.v1.npy`, and
+the store. `gene_nnz_name` gives its name, `<dataset_version_id>.gene_nnz.v1.npy`, and
 the `v1` is `GENE_NNZ_VERSION`. A new definition of the values gets a new version and new files, and
 the stores stay as they are.
 
@@ -224,7 +226,7 @@ census2_dataset_writer.provenance()
 
 ```bash
 cd census2-dataset-writer
-pip install -e '.[dev,s3]'
+pip install -e ../census2-sdk -e '.[dev,s3]'
 pytest
 mypy
 ```
