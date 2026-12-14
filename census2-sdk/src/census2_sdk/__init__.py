@@ -153,7 +153,7 @@ class Census:
         the `var` of `get_var`, each layer of `layers`, and `uns["census2"]`. If
         the SDK opened stores, `obs` has the columns that all of them hold. If the
         catalog excluded every store, `obs` has the columns of the store format,
-        which `OBS_COLUMNS` of the writer lists. `var` then comes from a call to
+        which `store_format.OBS_COLUMNS` lists. `var` then comes from a call to
         `get_var`.
 
         The sources must hold a store of the organism. If they hold none, the call
@@ -506,7 +506,7 @@ _STRING = pd.StringDtype(na_value=np.nan)
 def _empty_obs(column_names: Sequence[str] | None = None) -> pd.DataFrame:
     """The `obs` of a result without a cell, for a query that opened no store.
 
-    The columns and their types come from `OBS_COLUMNS` of the writer, and the dtypes
+    The columns and their types come from `store_format.OBS_COLUMNS`, and the dtypes
     are those that a read of a store gives. `column_names` names the columns of the
     frame, as in `_read_obs`.
     """
