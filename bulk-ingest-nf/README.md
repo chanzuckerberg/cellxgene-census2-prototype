@@ -195,12 +195,17 @@ Each step is a plain script and runs without Nextflow. `tools/cxg-manifest.py` a
 `cxg-ingest.py` needs the image's Python dependencies, so run it in the image, or install the
 package: `pip install '../census2-dataset-writer[s3]'`.
 
+This example ingests the first dataset of the manifest. The report covers every dataset of the
+manifest that it gets, so the example gives it a manifest with that one dataset.
+
 ```bash
+head -1 manifest.jsonl > one-dataset.jsonl
+
 modules/local/ingest/resources/usr/bin/cxg-ingest.py \
-    --record "$(head -1 manifest.jsonl)" --outdir ./out --refdata refdata/ --check
+    --record "$(cat one-dataset.jsonl)" --outdir ./out --refdata refdata/ --check
 
 modules/local/report/resources/usr/bin/ingestion-report.py ./out/*.json \
-    --manifest manifest.jsonl --out ingestion_report.json
+    --manifest one-dataset.jsonl --out ingestion_report.json
 ```
 
 ## AWS HealthOmics
