@@ -131,9 +131,16 @@ def open_counted(
     if _catalog.is_remote(uri):
         bucket, path = _catalog.split_remote(str(uri)) or (str(uri), "")
         base: Store = (bucket_clients or {}).get(bucket) or _catalog.client(bucket)
-        return zarr.open_group(CountingStore(base), path=path, mode="r")
+        return zarr.open_group(
+            CountingStore(base),
+            path=path,
+            mode="r",
+            zarr_format=_catalog.ZARR_FORMAT,
+        )
     base = zarr.storage.LocalStore(str(uri), read_only=True)
-    return zarr.open_group(CountingStore(base), mode="r")
+    return zarr.open_group(
+        CountingStore(base), mode="r", zarr_format=_catalog.ZARR_FORMAT
+    )
 
 
 def read_obs(uri: str) -> int:

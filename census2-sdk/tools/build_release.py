@@ -71,7 +71,7 @@ import pathlib
 import posixpath
 import sys
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 import anndata
@@ -100,13 +100,13 @@ def _require_name(value: str, kind: str) -> None:
 
 
 def _one_chunk(
-    write: Any,
-    group: Any,
+    write: Callable[..., None],
+    group: Any,  # noqa: ANN401  # anndata types the group as a zarr or an h5py node
     name: str,
-    elem: Any,
+    elem: object,
     *,
     dataset_kwargs: Mapping[str, Any],
-    iospec: Any,
+    iospec: object,
 ) -> None:
     """Write one element of the store. An array of the catalog parts is one chunk.
 

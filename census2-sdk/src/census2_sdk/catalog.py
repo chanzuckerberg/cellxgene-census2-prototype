@@ -19,7 +19,7 @@ import re
 import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import numpy as np
 import pandas as pd
@@ -72,6 +72,9 @@ COUNTED = tuple(
 # Schema 2.4.0 made these two columns multi-valued. Equality is membership.
 MULTIVALUED = frozenset({"disease", "disease_ontology_term_id"})
 MULTIVALUE_SEP = " || "
+
+# The Zarr format of each dataset store. The census dataset writer writes Zarr v3.
+ZARR_FORMAT: Final = 3
 
 REMOTE_SCHEMES = ("s3://", "gs://", "az://", "abfs://", "http://", "https://")
 
@@ -138,12 +141,16 @@ def open_store(
 
     The store opens at its path in the client of its bucket from `bucket_clients`. A
     remote URI whose bucket is not in `bucket_clients` gets a client of its own.
+
+    The open names Zarr v3, the format of each dataset store. zarr then reads
+    `zarr.json` only. With no format named, zarr also asks for the three metadata
+    files of Zarr v2. Each of them is one more request to the bucket.
     """
     if is_remote(uri):
         bucket, path = split_remote(str(uri)) or (str(uri), "")
         store = (bucket_clients or {}).get(bucket) or client(bucket)
-        return zarr.open_group(store, path=path, mode="r")
-    return zarr.open_group(str(uri), mode="r")
+        return zarr.open_group(store, path=path, mode="r", zarr_format=ZARR_FORMAT)
+    return zarr.open_group(str(uri), mode="r", zarr_format=ZARR_FORMAT)
 
 
 def members(value: str, column: str) -> list[str]:
@@ -247,7 +254,7 @@ def load_counts(source: Source) -> pd.DataFrame:
     return counts.reset_index(drop=True)
 
 
-def unrecorded(value: Any) -> bool:
+def unrecorded(value: Any) -> bool:  # noqa: ANN401  # a row entry is a list, an array, None, or a scalar null
     """True when a row records no value: the column is absent, None, or a scalar null.
 
     A value set (a list or an array) is recorded even when it is empty. A catalog

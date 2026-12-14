@@ -20,25 +20,32 @@ When we change an interface, do not add backward-compatibility shims (unless the
 
 ## Python style
 
-Lint and format the Python code with `pipx run ruff` before you commit a change to it. Run it in
+Lint and format the Python code with ruff before you commit a change to it. Run it in
 this order, and let ruff fix as much as it can before you touch anything yourself:
 
 ```bash
-pipx run ruff check --fix .     # ruff fixes what it can
-pipx run ruff format .
-pipx run ruff check .           # then work through what is left, by hand
+./ruff.sh check --fix .     # ruff fixes what it can
+./ruff.sh format .
+./ruff.sh check .           # then work through what is left, by hand
 ```
 
-`pipx run` takes the current ruff release, and we take its default rules and its default width.
-There is no ruff configuration file, and nothing pins a version. This suits a small codebase at the
-start of a project: the defaults cost us no decisions, and a release that moves them costs little
-to absorb. CI runs these same unpinned commands, so a runner and a workstation cannot disagree. The
-cost is that a ruff release can fail a commit that changed nothing, and the fix is to run the
-commands again and commit the result.
+`ruff.sh` runs ruff through `pipx run`, in the version range that `required-version` in the root
+`ruff.toml` names. The range pins the minor version of ruff, and it changes only by a commit. We
+take the default rules and the default width of ruff, and `ruff.toml` adds one rule (see below). CI
+and the local hooks call the same script, so they run the same range. ruff also stops with an error
+when another minor version runs.
+
+To move to a new minor version, change the range in `ruff.toml`. Then run the commands and commit
+what the new release changes.
 
 Every Python file carries a `.py` extension, the Nextflow module binaries included. Ruff finds
 files by extension, so a script without one is skipped without a word. That is also what keeps a
-configuration file unnecessary today.
+list of files out of the configuration.
+
+**An annotation names a type and not `Any`.** The root `ruff.toml` selects the rule ANN401, and the
+SDK settings extend that file. A reader of a signature then sees what a function takes and returns.
+Where a value has no narrower type, the annotation keeps `Any` with a `noqa: ANN401` comment that
+gives the reason. The tests are exempt.
 
 `ruff format` also reformats the Python blocks inside the markdown files, so expect `README.md` to
 appear in the diff.
@@ -56,11 +63,11 @@ cd census2-dataset-writer && pip install -e '.[dev]' && mypy
 The settings live in the package's own `pyproject.toml` rather than in a repository-wide file, so
 run mypy from the package directory: from anywhere else it finds no configuration and silently
 drops `strict`. It also needs an environment where the package's dependencies are installed, so it
-cannot run isolated the way `pipx run ruff` does.
+cannot run isolated the way the ruff commands do.
 
 **Local hooks run these checks before a commit.** Install the hooks of `.pre-commit-config.yaml`
-with `prek install` or `pre-commit install`. The ruff hooks run `pipx run ruff check --fix .` and
-`pipx run ruff format .` on each commit, with the same unpinned release as CI. The mypy hooks run
+with `prek install` or `pre-commit install`. The ruff hooks run the `check --fix` and `format`
+commands above on each commit. The mypy hooks run
 from a package directory when a commit adds or changes a file of that package. They need the
 environment of the package. The SDK hook also runs for a change in `census2-dataset-writer`. A
 commit that only deletes files starts no mypy hook, and CI checks that commit.
@@ -70,6 +77,12 @@ commit that only deletes files starts no mypy hook, and CI checks that commit.
 This policy applies to all project documentation: markdown files, docstrings, and code comments.
 
 - MANDATORY DIRECTIVE: write in the style of ASD-STE100 Simplified Technical English.
+- Say what a thing is, what it does, and what it expects, in that order. This rule has priority when it conflicts with the STE style.
+  - Use the positive form. Write what the code checks or needs. Keep a negative for a real limit that the reader must know.
+  - Name the real object, such as a dataset or a store. A placeholder such as "a row" makes the reader ask which one.
+  - Keep each sentence to one idea. Two short parallel facts can share a sentence.
+  - Write: "Every dataset in the release is expected to carry that version. The SDK checks this when it opens a release, and the release builder checks it when it builds one."
+  - Avoid: "The SDK refuses a release with a row that records no version, and the release builder refuses a catalog with such a row."
 - Assume the reader has a general background in scRNA bioinformatics. Use the domain terms and acronyms without verbose introduction.
 - Disclose complex ideas and designs progressively. The first pass can be simplified, or imperfectly accurate, if it gives a *readable* big picture. Add the necessary details and nuance after it.
 - Keep the whole sentence/section/document readable and coherent when you edit it. The smallest correct edit is not always the best edit to make.

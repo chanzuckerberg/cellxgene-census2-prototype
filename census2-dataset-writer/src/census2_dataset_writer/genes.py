@@ -167,7 +167,10 @@ def locate(
 
 
 def _remap(
-    block: Any, columns: np.ndarray, positions: np.ndarray, n_genes: int
+    block: Any,  # noqa: ANN401  # a dask block: sparse or dense
+    columns: np.ndarray,
+    positions: np.ndarray,
+    n_genes: int,
 ) -> sp.csr_matrix:
     """One row block, with the kept columns moved to their reference positions."""
     csr = sp.csr_matrix(block)[:, columns]
@@ -183,7 +186,9 @@ def _remap(
 
 
 def project_matrix(
-    x: Any, projection: VarProjection, n_genes: int
+    x: Any,  # noqa: ANN401  # the `X` of an AnnData: a dask array, sparse, or dense
+    projection: VarProjection,
+    n_genes: int,
 ) -> da.Array | sp.csr_matrix:
     """`x` with its kept columns moved to reference positions. The result is CSR.
 
@@ -253,7 +258,9 @@ def project(
 
 
 def with_gene_axis(
-    adata: anndata.AnnData, x: Any, var: pd.DataFrame
+    adata: anndata.AnnData,
+    x: Any,  # noqa: ANN401  # the `X` of an AnnData: a dask array, sparse, or dense
+    var: pd.DataFrame,
 ) -> anndata.AnnData:
     """The cells of `adata` on another gene axis: a new AnnData with `x` and `var`.
 

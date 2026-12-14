@@ -42,6 +42,8 @@ packages = ["src/census2_sdk"]
 # Name the source root, so that ruff sorts `census2_sdk` as first-party from any
 # working directory. CI runs ruff from the repository root.
 src = ["src"]
+# The one rule that the repository adds to the ruff defaults.
+extend = "../ruff.toml"
 
 [tool.pytest.ini_options]
 # The tests import tools/build_catalog.py and tools/build_release.py, the prototype
