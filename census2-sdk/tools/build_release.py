@@ -135,7 +135,7 @@ def _write_store(
     # a string column, which is one array and can hold a null. `write_zarr` makes it a
     # categorical, which is two arrays. With pandas 2, anndata writes a nullable string
     # column only with this setting.
-    root = zarr.open_group(target, mode="w")
+    root = zarr.open_group(target, mode="w", zarr_format=catalog.ZARR_FORMAT)
     with anndata.settings.override(allow_write_nullable_strings=True):
         write_dispatched(root, "/", adata, callback=_one_chunk)
     with warnings.catch_warnings():

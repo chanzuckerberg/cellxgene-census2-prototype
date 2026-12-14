@@ -73,7 +73,8 @@ COUNTED = tuple(
 MULTIVALUED = frozenset({"disease", "disease_ontology_term_id"})
 MULTIVALUE_SEP = " || "
 
-# The Zarr format of each dataset store. The census dataset writer writes Zarr v3.
+# The Zarr format of each dataset store and of each organism store of a release. The
+# census dataset writer and the release builder write Zarr v3.
 ZARR_FORMAT: Final = 3
 
 REMOTE_SCHEMES = ("s3://", "gs://", "az://", "abfs://", "http://", "https://")

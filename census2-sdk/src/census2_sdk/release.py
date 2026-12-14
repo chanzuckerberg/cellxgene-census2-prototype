@@ -272,7 +272,9 @@ def _group(organism: str, root: bytes, files: Mapping[str, bytes]) -> zarr.Group
     }
     buffers["zarr.json"] = zarr.buffer.cpu.Buffer.from_bytes(root)
     store = zarr.storage.MemoryStore(cast("Any", buffers), read_only=True)
-    return zarr.open_group(store, mode="r", use_consolidated=True)
+    return zarr.open_group(
+        store, mode="r", use_consolidated=True, zarr_format=catalog.ZARR_FORMAT
+    )
 
 
 def _rows(group: zarr.Group) -> tuple[pd.DataFrame, list[str]]:
