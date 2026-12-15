@@ -1,5 +1,5 @@
 # The build context is the repository root, because the runtime image installs
-# the census2-dataset-writer package. Everything a build does not read stays out
+# the census2-dataset-writer package and the census2-sdk package. Everything a build does not read stays out
 # of the context, the Nextflow work and output directories included.
 .git
 .github

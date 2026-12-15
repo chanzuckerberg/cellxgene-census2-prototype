@@ -695,6 +695,20 @@ def test_harmonize_projects_obs_and_genes(refdata: Path) -> None:
     assert np.array_equal(x.toarray(), expected)
 
 
+def test_derived_obs_columns_take_their_types_from_the_list(
+    refdata: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`OBS_COLUMNS` is the one source of the type of a column that the writer adds."""
+    col_type = census2_dataset_writer.ColType
+    types = census2_dataset_writer._OBS_TYPES
+    assert types == dict(census2_dataset_writer.OBS_COLUMNS)
+    monkeypatch.setitem(types, "nnz", col_type.FLOAT64)
+    monkeypatch.setitem(types, "n_measured_vars", col_type.FLOAT64)
+    obs = census2_dataset_writer.harmonize(dataset(), refdata=refdata).obs
+    assert obs["nnz"].dtype == np.float64
+    assert obs["n_measured_vars"].dtype == np.float64
+
+
 def test_author_columns_are_dropped_and_reported(tmp_path: Path) -> None:
     """A name with a `/` would fail the Zarr write. It is not stored."""
     source = tmp_path / "source.h5ad"
@@ -1228,34 +1242,6 @@ def test_write_refuses_obs_for_another_dataset(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="must hold only the summary record's d"):
         write(adata, tmp_path / "store.zarr", summary=dict(GOOD_RECORD))
     assert not (tmp_path / "store.zarr").exists()
-
-
-# --- the store format module -------------------------------------------------
-
-
-def test_store_format_imports_only_the_standard_library() -> None:
-    """A reader can take the store format without the writer's dependencies.
-
-    The test loads the module file alone, in a new interpreter, so that the
-    package's own imports do not count.
-    """
-    import subprocess
-    import sys
-
-    path = Path(census2_dataset_writer.store_format.__file__)
-    code = (
-        "import importlib.util, sys\n"
-        f"spec = importlib.util.spec_from_file_location('store_format', {str(path)!r})\n"
-        "module = importlib.util.module_from_spec(spec)\n"
-        "spec.loader.exec_module(module)\n"
-        "heavy = {'anndata', 'numpy', 'pandas', 'zarr', 'dask', 'h5py', 'scipy'}\n"
-        "print(sorted(heavy & set(sys.modules)))\n"
-    )
-    out = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=False
-    )
-    assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == "[]"
 
 
 # --- the obs schema --------------------------------------------------------------

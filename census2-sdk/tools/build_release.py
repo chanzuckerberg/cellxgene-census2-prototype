@@ -55,15 +55,14 @@ import posixpath
 import sys
 
 import anndata
-import census2_dataset_writer
 import numpy as np
 import pandas as pd
 import zarr
 from anndata.io import read_elem
 
-from census2_sdk import catalog, release
+from census2_sdk import catalog, release, store_format
 
-MEASURED = census2_dataset_writer.MEASURED_COLUMN
+MEASURED = store_format.MEASURED_COLUMN
 
 
 def _require_name(value: str, kind: str) -> None:
@@ -169,7 +168,7 @@ def gene_nnz(
     The array must be `int64` with one value for each gene of `var`. A gene that the
     dataset did not measure must have zero, and no value can be above `n_obs`.
     """
-    name = census2_dataset_writer.gene_nnz_name(dataset_version_id)
+    name = store_format.gene_nnz_name(dataset_version_id)
     uri = posixpath.join(posixpath.dirname(store_uri.rstrip("/")), name)
     try:
         content = catalog.read(uri)

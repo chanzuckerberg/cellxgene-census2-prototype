@@ -12,6 +12,8 @@ on:
     paths:
       - "bulk-ingest-nf/**"
       - "census2-dataset-writer/**"
+      # The writer depends on the SDK, which defines the store format.
+      - "census2-sdk/**"
       - ".github/workflows/bulk-ingest-nf.yml"
       # The lint job reads the rule and the version range of this file, through
       # ruff.sh.
@@ -21,6 +23,8 @@ on:
     paths:
       - "bulk-ingest-nf/**"
       - "census2-dataset-writer/**"
+      # The writer depends on the SDK, which defines the store format.
+      - "census2-sdk/**"
       - ".github/workflows/bulk-ingest-nf.yml"
       # The lint job reads the rule and the version range of this file, through
       # ruff.sh.
@@ -64,9 +68,11 @@ jobs:
           python-version: "3.12"
 
       # Not editable: the tests then run against the installed package, which is
-      # what the image ships and what an external user gets.
+      # what the image ships and what an external user gets. The writer depends on
+      # census2-sdk, and no package index holds the SDK, so the command names the
+      # SDK's directory in this checkout.
       - name: Install
-        run: pip install '.[dev,s3]'
+        run: pip install ../census2-sdk '.[dev,s3]'
 
       - name: Unit tests
         run: pytest -q
@@ -111,7 +117,7 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       # The context is the repository root, because the image installs the
-      # census2-dataset-writer package. The build also runs the import check in
+      # census2-dataset-writer package and the census2-sdk package. The build also runs the import check in
       # the Dockerfile, so a missing dependency fails here, not in a task.
       - name: Build the runtime image
         uses: docker/build-push-action@v6

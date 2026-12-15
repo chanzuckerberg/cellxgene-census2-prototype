@@ -12,15 +12,15 @@
    "skip": 49
   },
   "by_owner": {
-   "4.14": {
-    "column-set var.n_measured_obs (expected)": 13,
-    "column-set var.nnz (expected)": 13
-   },
-   "4.2": {
+   "gene reference": {
     "column-set var.feature_version (expected)": 13,
     "row-set var genes, SDK only (expected)": 10
    },
-   "4.5": {
+   "release builder": {
+    "column-set var.n_measured_obs (expected)": 13,
+    "column-set var.nnz (expected)": 13
+   },
+   "writer harmonization": {
     "value obs.raw_mean_nnz (expected)": 1,
     "value obs.raw_sum (expected)": 1
    }
@@ -67,7 +67,7 @@
      "kind": "row-set",
      "where": "var genes, SDK only",
      "detail": "17397 genes; X compared on 61497 shared genes",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "genes of the pinned reference that the Census 1 build does not hold",
      "expected": "the SDK's var is the whole pinned reference"
     },
@@ -75,7 +75,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -83,7 +83,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -91,7 +91,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -110,7 +110,7 @@
    },
    "status": "unsupported",
    "reason": "the SDK filter takes equality and membership only: 'nnz >= 500'",
-   "owner": "6.7"
+   "owner": "filter interface"
   },
   {
    "query": "cell_type_slice:census_data/homo_sapiens",
@@ -133,7 +133,7 @@
      "kind": "row-set",
      "where": "var genes, SDK only",
      "detail": "17397 genes; X compared on 61497 shared genes",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "genes of the pinned reference that the Census 1 build does not hold",
      "expected": "the SDK's var is the whole pinned reference"
     },
@@ -141,7 +141,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -149,7 +149,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -157,7 +157,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -185,7 +185,7 @@
      "kind": "row-set",
      "where": "var genes, SDK only",
      "detail": "17397 genes; X compared on 61497 shared genes",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "genes of the pinned reference that the Census 1 build does not hold",
      "expected": "the SDK's var is the whole pinned reference"
     },
@@ -193,7 +193,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -201,7 +201,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -209,7 +209,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -237,7 +237,7 @@
      "kind": "row-set",
      "where": "var genes, SDK only",
      "detail": "17397 genes; X compared on 61497 shared genes",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "genes of the pinned reference that the Census 1 build does not hold",
      "expected": "the SDK's var is the whole pinned reference"
     },
@@ -245,7 +245,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -253,7 +253,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -261,7 +261,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -291,7 +291,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -299,7 +299,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -307,7 +307,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -337,7 +337,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -345,7 +345,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -353,7 +353,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -381,7 +381,7 @@
      "kind": "row-set",
      "where": "var genes, SDK only",
      "detail": "17397 genes; X compared on 61497 shared genes",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "genes of the pinned reference that the Census 1 build does not hold",
      "expected": "the SDK's var is the whole pinned reference"
     },
@@ -389,7 +389,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -397,7 +397,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -405,7 +405,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -439,7 +439,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -447,7 +447,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -455,7 +455,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -483,7 +483,7 @@
      "kind": "row-set",
      "where": "var genes, SDK only",
      "detail": "17397 genes; X compared on 61497 shared genes",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "genes of the pinned reference that the Census 1 build does not hold",
      "expected": "the SDK's var is the whole pinned reference"
     },
@@ -491,7 +491,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -499,7 +499,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -507,7 +507,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -558,7 +558,7 @@
      "kind": "row-set",
      "where": "var genes, SDK only",
      "detail": "17397 genes; X compared on 61497 shared genes",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "genes of the pinned reference that the Census 1 build does not hold",
      "expected": "the SDK's var is the whole pinned reference"
     },
@@ -566,7 +566,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -574,7 +574,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -582,7 +582,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -618,7 +618,7 @@
      "kind": "row-set",
      "where": "var genes, SDK only",
      "detail": "17397 genes; X compared on 61497 shared genes",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "genes of the pinned reference that the Census 1 build does not hold",
      "expected": "the SDK's var is the whole pinned reference"
     }
@@ -637,7 +637,7 @@
    },
    "status": "unsupported",
    "reason": "the SDK filter takes equality and membership only: 'nnz >= 500'",
-   "owner": "6.7"
+   "owner": "filter interface"
   },
   {
    "query": "cell_type_slice:census_data/mus_musculus",
@@ -719,7 +719,7 @@
      "kind": "value",
      "where": "obs.raw_mean_nnz",
      "detail": "identity np.str_('0380ddce-c31b-422a-88fe-34a1945bd949|CKDTf0%BPL'): left np.float64(10408.982409850483) vs right np.float64(10408.982849604221)",
-     "owner": "4.5",
+     "owner": "writer harmonization",
      "reason": "per-cell statistics that the writer computes",
      "expected": "Census 1 rounds a float32 row sum above 2**24"
     },
@@ -727,7 +727,7 @@
      "kind": "value",
      "where": "obs.raw_sum",
      "detail": "identity np.str_('0380ddce-c31b-422a-88fe-34a1945bd949|CKDTf0%BPL'): left np.float64(23670026.0) vs right np.float64(23670027.0)",
-     "owner": "4.5",
+     "owner": "writer harmonization",
      "reason": "per-cell statistics that the writer computes",
      "expected": "Census 1 rounds a float32 row sum above 2**24"
     },
@@ -735,7 +735,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -743,7 +743,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -751,7 +751,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -804,7 +804,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -812,7 +812,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -820,7 +820,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -890,7 +890,7 @@
      "kind": "row-set",
      "where": "var genes, SDK only",
      "detail": "24933 genes; X compared on 53384 shared genes",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "genes of the pinned reference that the Census 1 build does not hold",
      "expected": "the SDK's var is the whole pinned reference"
     },
@@ -898,7 +898,7 @@
      "kind": "column-set",
      "where": "var.n_measured_obs",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -906,7 +906,7 @@
      "kind": "column-set",
      "where": "var.nnz",
      "detail": "present on left only",
-     "owner": "4.14",
+     "owner": "release builder",
      "reason": "corpus aggregates that the release builder sums from the per-dataset files",
      "expected": "the release builder does not add the corpus aggregates yet"
     },
@@ -914,7 +914,7 @@
      "kind": "column-set",
      "where": "var.feature_version",
      "detail": "present on right only",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "a column of the pinned reference that Census 1 drops",
      "expected": "the SDK's var keeps this column of the pinned reference"
     }
@@ -950,7 +950,7 @@
      "kind": "row-set",
      "where": "var genes, SDK only",
      "detail": "24933 genes; X compared on 53384 shared genes",
-     "owner": "4.2",
+     "owner": "gene reference",
      "reason": "genes of the pinned reference that the Census 1 build does not hold",
      "expected": "the SDK's var is the whole pinned reference"
     }

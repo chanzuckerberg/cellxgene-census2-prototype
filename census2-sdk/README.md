@@ -14,6 +14,10 @@ pip install ./census2-sdk          # local catalog over local stores
 pip install './census2-sdk[s3]'    # also read stores and catalogs on S3
 ```
 
+The SDK defines the store format in `census2_sdk.store_format`, and `census2-dataset-writer` depends
+on the SDK for it. The SDK package needs no other package of this repository. The tools and the
+tests of the SDK import the writer (see "Develop").
+
 zarr ships no S3 client. The `s3` extra adds `obstore`, and the SDK uses it only for a remote URI.
 
 ## Build the catalog
@@ -124,7 +128,14 @@ The result holds:
 - `uns["census2"]`, the sources, the releases among them, the count of catalog rows for the
   organism, and the count of stores opened
 
-When no cell matches, `get_anndata` returns None.
+When no cell matches, `get_anndata` returns an AnnData with zero rows, as Census 1 does. The result
+has the `obs` columns with their types, the `var` above, each layer of `layers`, and
+`uns["census2"]`. If the catalog excluded every store, the SDK opens no store for cells. The `obs`
+columns then come from the store format (`OBS_COLUMNS` of `census2_sdk.store_format`), and the count
+of stores opened is 0.
+
+The sources must hold a store of the organism. If they hold none, `get_anndata` and `get_obs` raise
+`ValueError`, as `get_var` does. `count_cells` returns 0 for that organism.
 
 ## Read `obs` only
 
@@ -137,7 +148,7 @@ obs = census.get_obs(
 
 `get_obs` returns the `obs` of the selected cells as a DataFrame and reads no `X`. The frame equals
 the `obs` of the result of `get_anndata` for the same filter, and the SDK applies the same checks.
-When no cell matches, `get_obs` returns None.
+When no cell matches, `get_obs` returns a frame with zero rows and the same columns.
 
 `column_names` names the columns of the result, in that order. From each store, the SDK then reads
 only these columns, the filter columns, `dataset_id`, and `observation_joinid`. A store without a
@@ -252,7 +263,8 @@ It compares the cell sets, the gene sets, and the values on the intersection. A 
 re-curated dataset version can hold other cells, so a cell-set difference is a finding to record.
 
 ```bash
-uv run --python 3.12 --with cellxgene-census==1.18.0 --with './census2-sdk[s3]' \
+uv run --python 3.12 --with cellxgene-census==1.18.0 \
+    --with ./census2-dataset-writer --with './census2-sdk[s3]' \
     census2-sdk/tools/compare_census1.py --catalog catalog.parquet --dataset-id <dataset_id> \
     --out census2-sdk/tools/results/compare_<dataset_id>.json
 ```
@@ -276,10 +288,9 @@ pytest
 mypy
 ```
 
-The catalog builder in `tools/` imports `census2-dataset-writer` for the summary record: its type,
-its location in the store, and the check of its fields. The release builder imports it for the name
-of the `measured` column and the name of the per-gene nnz file. Thus the tests and mypy need the
-writer installed. The SDK package itself does not depend on it.
+The tools and the tests need the writer, so the command names its directory. The catalog builder in
+`tools/` imports the writer to read the summary record of a store and to check its fields, and the
+tests write their stores with the writer.
 
 Run both from this directory. `pytest` and `mypy` read their settings from `pyproject.toml` here. The tests write
 small stores to a temporary directory and need no network and no credentials. Lint and format with the ruff commands of the root `AGENTS.md`
