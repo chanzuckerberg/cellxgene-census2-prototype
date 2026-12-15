@@ -208,6 +208,8 @@ class Census:
             var = self.get_var(organism)
         genes = var.index
         kept = None if var_ids is None else _gene_positions(genes, var_ids)
+        if kept is not None and len(kept) == len(genes):
+            kept = None  # `var_ids` names every gene, so no store needs a copy
 
         def read(row: dict[str, Any]) -> anndata.AnnData:
             part = _read_store(row, canonical, layers, bucket_clients)

@@ -543,7 +543,9 @@ def test_store_with_another_var_refused(
     prefix = tmp_path / "out"
     prefix.mkdir()
     for seed, dataset_id in enumerate(["ds-a", "ds-x"]):
-        var_ids = REFERENCE_IDS if dataset_id == "ds-a" else REFERENCE_IDS[::-1]
+        # The first gene keeps its position, and the other genes are in reverse order.
+        other = [REFERENCE_IDS[0], *REFERENCE_IDS[:0:-1]]
+        var_ids = REFERENCE_IDS if dataset_id == "ds-a" else other
         adata = make_store(
             dataset_id, 5, REFERENCE_IDS, ["lung"], ["normal"], seed, var_ids=var_ids
         )
@@ -1167,12 +1169,21 @@ def test_full_gene_assay_uses_feature_length(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("max_workers", [1, 3])
 def test_var_ids_select_genes_in_reference_order(
-    corpus: dict[str, Path], max_workers: int
+    corpus: dict[str, Path], max_workers: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The result equals the result with every gene, restricted to the named genes."""
     census = census2_sdk.open_census([corpus["catalog"]])
     obs_filter = {"tissue": ["lung", "kidney"]}  # selects all three stores
     whole = census.get_anndata("homo_sapiens", obs_filter, layers=["normalized"])
+    # The SDK removes the other genes of a store before it concatenates the stores.
+    concat = anndata.concat
+    widths: list[int] = []
+
+    def recorded(parts: list[anndata.AnnData], **kwargs: Any) -> anndata.AnnData:
+        widths.extend(part.n_vars for part in parts)
+        return concat(parts, **kwargs)
+
+    monkeypatch.setattr(anndata, "concat", recorded)
     # The argument is in another order than the reference and names one gene twice.
     var_ids = [REFERENCE_IDS[i] for i in (7, 2, 15, 7)]
     result = census.get_anndata(
@@ -1183,6 +1194,7 @@ def test_var_ids_select_genes_in_reference_order(
         max_workers=max_workers,
     )
     names = [REFERENCE_IDS[i] for i in (2, 7, 15)]
+    assert widths == [3, 3, 3]
     assert list(result.var_names) == names
     want = whole[:, names]
     pd.testing.assert_frame_equal(
