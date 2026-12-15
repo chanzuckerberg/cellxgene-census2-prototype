@@ -1152,3 +1152,22 @@ def test_the_command_builds_a_release(
     assert "3 stores" in capsys.readouterr().out
     assert (releases / NAME / release.MANIFEST_NAME).exists()
     assert build_release.main([str(live["catalog"])]) == 2
+
+
+def test_a_count_code_names_a_label_of_its_own_column() -> None:
+    labels = [release.label("tissue", "lung"), release.label("disease", "normal")]
+    tissue = release.COUNT_COLUMNS.index("tissue")
+    row = np.full(len(release.COUNT_COLUMNS), -1, dtype=np.int64)
+    row[0], row[-2], row[-1] = 0, 1, 5
+
+    def counts(code: int) -> pd.DataFrame:
+        table = row.copy()
+        table[tissue] = code
+        group = zarr.open_group(zarr.storage.MemoryStore(), mode="w", zarr_format=3)
+        write_elem(group.require_group("uns"), release.CELL_COUNTS, table[None, :])
+        return release._counts(group, labels, np.array(["v1"], dtype=object))
+
+    assert counts(0)["tissue"].tolist() == ["lung"]
+    # The code 1 is in the range of the labels, and its label is of `disease`.
+    with pytest.raises(release.ReleaseError, match="another column"):
+        counts(1)

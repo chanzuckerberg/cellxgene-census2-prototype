@@ -359,6 +359,18 @@ def _counts(
             "the cell count matrix names a dataset or a label that the store "
             "does not hold"
         )
+    # A code is a position in the labels of every column, so the range check passes a
+    # label of another column. The `None` is the column of the code -1.
+    owners = np.array(
+        [name.partition("\t")[0] if "\t" in name else None for name in labels] + [None]
+    )
+    for position, column in enumerate(catalog.COUNTED, start=1):
+        named = owners[table[:, position]]
+        if ((named != column) & (table[:, position] >= 0)).any():
+            raise ReleaseError(
+                f"the cell count matrix gives the column {column} a label of "
+                "another column"
+            )
     # The code -1 of a null indexes the None at the end.
     values = np.array(
         [name.partition("\t")[2] for name in labels] + [None], dtype=object
