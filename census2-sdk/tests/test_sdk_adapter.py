@@ -3,7 +3,7 @@
 import pathlib
 from collections.abc import Callable, Sequence
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import anndata as ad
 import build_catalog
@@ -199,6 +199,9 @@ def test_run_one_fails_when_the_sdk_lacks_a_census_1_gene(
     tmp_path: pathlib.Path, sdk_genes: list[str], status: str
 ) -> None:
     class Stores:
+        # The stand-in is a catalog, and not a release.
+        releases: ClassVar[dict[str, str]] = {}
+
         def get_anndata(
             self, organism: str, obs_filter: object, layers: object = ()
         ) -> ad.AnnData:
@@ -245,6 +248,11 @@ def test_an_expected_difference_holds_in_its_declared_direction() -> None:
     assert not why(Finding("column-set", "var.feature_version", "present on left only"))
     assert why(Finding("column-set", "var.nnz", "present on left only"))
     assert not why(Finding("column-set", "var.nnz", "present on right only"))
+    # A release holds the gene totals, so a run on a manifest expects them.
+    totals = Finding("column-set", "var.nnz", "present on left only")
+    assert not expected(totals, {}, {}, on_release=True)
+    version = Finding("column-set", "var.feature_version", "present on right only")
+    assert expected(version, {}, {}, on_release=True)
     assert not why(Finding("column-set", "X.normalized", "present on left only"))
 
 
@@ -298,6 +306,9 @@ def test_run_one_accepts_only_the_float32_rounding_of_raw_sum(
         return adata
 
     class Stores:
+        # The stand-in is a catalog, and not a release.
+        releases: ClassVar[dict[str, str]] = {}
+
         def get_anndata(
             self, organism: str, obs_filter: object, layers: object = ()
         ) -> ad.AnnData:

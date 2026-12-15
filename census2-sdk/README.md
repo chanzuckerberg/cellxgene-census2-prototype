@@ -141,9 +141,10 @@ The result holds:
 
 When no cell matches, `get_anndata` returns an AnnData with zero rows, as Census 1 does. The result
 has the `obs` columns with their types, the `var` above, each layer of `layers`, and
-`uns["census2"]`. If the catalog excluded every store, the SDK opens no store for cells. The `obs`
-columns then come from the store format (`OBS_COLUMNS` of `census2_sdk.store_format`), and the count
-of stores opened is 0.
+`uns["census2"]`. If the catalog excluded every store, the SDK opens no store for cells, and the
+count of stores opened is 0. The `obs` columns then come from the release, which records the columns
+of its dataset stores. That applies when one release holds every dataset of the organism. With other
+sources, the columns come from the store format (`OBS_COLUMNS` of `census2_sdk.store_format`).
 
 The sources must hold a store of the organism. If they hold none, `get_anndata` and `get_obs` raise
 `ValueError`, as `get_var` does. `count_cells` returns 0 for that organism.
@@ -175,6 +176,12 @@ var = census.get_var("homo_sapiens")
 it. The frame is the `var` of a `get_anndata` result, and the SDK reads it from one store. Every
 catalog row of the organism must record the gene reference version that the SDK pins.
 
+When one release holds every dataset of the organism, `var` also has the columns `nnz` and
+`n_measured_obs`. `nnz` is the number of cells with a nonzero count of the gene. `n_measured_obs`
+is the number of cells in the datasets that measured the gene. Both are totals over the datasets of
+the release, and the SDK reads them from the organism store of the release. When a catalog or a
+second release also holds a dataset of the organism, `var` holds the reference columns only.
+
 ## Presence matrix
 
 ```python
@@ -186,9 +193,11 @@ DataFrame. The index is the `dataset_id` of each store of the organism, and the 
 `feature_id`s of `get_var`. `X` cannot show the difference between an unmeasured gene and a
 measured value of zero, and this matrix can.
 
-The call opens every store of the organism and reads only the `measured` column of its `var`. It
-reads no `obs` and no `X`. The SDK applies the checks of `get_var`, and it checks that each store
-holds one `measured` value for each gene of the reference.
+When one release holds every dataset of the organism, the matrix comes from the organism store of
+the release. The SDK then opens no dataset store. With other sources, the call opens every store
+of the organism and reads only the `measured` column of its `var`. It reads no `obs` and no `X`, and
+it checks that each store holds one `measured` value for each gene of the reference. In both cases
+the SDK applies the reference check of `get_var`.
 
 ## Query a release
 
