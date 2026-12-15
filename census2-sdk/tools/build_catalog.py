@@ -58,7 +58,8 @@ def summary_record(
 ) -> census2_dataset_writer.SummaryRecord:
     """The summary record of the store `name`. Refuse a store that has no usable one.
 
-    `census2-dataset-writer` defines the record, reads it, and checks its fields.
+    `census2_sdk.store_format` defines the record. `census2-dataset-writer` reads
+    it from the store and checks its fields.
     A catalog that dropped a store without a record quietly would drop its cells
     from every query.
     """

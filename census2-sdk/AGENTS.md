@@ -13,12 +13,23 @@ This file records the sharp edges of the code, and the scaffolding that the writ
 - The catalog holds no numeric ranges and the filter accepts no numeric column. The stores hold no
   `raw_sum`, `nnz`, or the other three columns of design 2.1.
 
+## The store format and the writer
+
+`census2_sdk.store_format` defines the store format: the `obs` columns, the `measured` column, the
+summary record, and the name of the per-gene nnz file. The module imports only the standard library.
+`census2-dataset-writer` depends on the SDK and imports this module. The SDK package does not import
+the writer, so an SDK install takes neither the writer nor its additional requirements, such as
+dask and the pinned `cellxgene-ontology-guide`.
+
+The tools and the tests of the SDK import the writer. No package index holds the two packages, so
+an install for development names both directories.
+
 ## The catalog builder
 
-`tools/build_catalog.py` imports `census2-dataset-writer`, which defines the summary record, reads
-it, and checks its fields with `read_summary`. The builder thus shares one definition of the record
-with the writer. The SDK package does not depend on the writer, so a user of the SDK does not
-install it. The tests and mypy do need it, and CI installs it.
+`tools/build_catalog.py` imports `census2-dataset-writer`. It reads the summary record of each store
+with the writer's `read_summary`, which also checks the fields of the record.
+`census2_sdk.store_format` defines the record, so the builder, the writer, and the SDK share one
+definition.
 
 ## The cell counts
 
@@ -45,10 +56,10 @@ from that content, so they agree also when the catalog changes later. The live c
 
 ## The release builder
 
-`tools/build_release.py` imports the SDK and `census2-dataset-writer`. The SDK defines the manifest
-and the parts of the organism stores in `census2_sdk.release`. The writer defines the name of the
-`measured` column and the name of the per-gene nnz file. The SDK and the writer do not import each
-other, and neither imports the release builder.
+`tools/build_release.py` imports the SDK only. The SDK defines the manifest and the parts of the
+organism stores in `census2_sdk.release`. It defines the name of the `measured` column and the name
+of the per-gene nnz file in `census2_sdk.store_format`. The SDK package and the writer do not import
+the release builder.
 
 The builder reads the live catalog once, with `catalog.read`. The catalog and the cell counts in the
 organism stores, and the manifest, are derived from that content, so they describe one catalog
@@ -88,7 +99,7 @@ excludes a dataset with a known empty set (design 2.2).
 
 The store is also the home of the cell-level `obs` schema. `uns["cell_obs_schema"]` lists the name
 and type of each `obs` column of a dataset store, in column order. The types are the values of
-`census2_dataset_writer.ColType`, the column types of the store format. The table is there for later
+`census2_sdk.store_format.ColType`, the column types of the store format. The table is there for later
 SDK work.
 
 The builder takes the schema from the anndata encoding of each column, which is in the store

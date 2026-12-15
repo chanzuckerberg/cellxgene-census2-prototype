@@ -1,7 +1,7 @@
 """The format of a Census 2 store: the names and records that a reader relies on.
 
 A store is an AnnData-Zarr group. This module names what Census 2 adds to that
-format, so that the writer and a reader of a store use one definition:
+format, so that the writer and the SDK use one definition:
 
 - `DATASET_ID_COLUMN`, the `obs` column that names each cell's dataset.
 - `OBS_COLUMNS`, the columns of a store's `obs`, in order, each with its
@@ -13,9 +13,8 @@ format, so that the writer and a reader of a store use one definition:
 - `gene_nnz_name`, the name of the per-gene nnz file next to a store, and
   `GENE_NNZ_VERSION`, the version in that name.
 
-The module imports only the standard library, so a reader could depend on it
-without the writer's dependencies. The package re-exports these names. The SDK
-repeats some of them today, because it does not depend on the writer.
+The module imports only the standard library. The census dataset writer imports
+it and re-exports these names, so the writer depends on the SDK.
 """
 
 from enum import Enum

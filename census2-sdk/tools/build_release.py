@@ -75,7 +75,6 @@ from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 import anndata
-import census2_dataset_writer
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq  # type: ignore[import-untyped]  # pyarrow has no types
@@ -83,10 +82,10 @@ import zarr
 from anndata.experimental import write_dispatched
 from anndata.io import read_elem
 
-from census2_sdk import catalog, release
+from census2_sdk import catalog, release, store_format
 
-MEASURED = census2_dataset_writer.MEASURED_COLUMN
-ColType = census2_dataset_writer.ColType
+MEASURED = store_format.MEASURED_COLUMN
+ColType = store_format.ColType
 # The anndata encodings of a column of strings.
 _STRING_ENCODINGS = ("string-array", "nullable-string-array")
 # The schema of the cell `obs`: the name and the type of each column, in order.
@@ -175,7 +174,7 @@ def reference_versions(frame: pd.DataFrame) -> dict[str, str]:
 def obs_schema(store_uri: str, obs: zarr.Group) -> ObsSchema:
     """The columns of the `obs` of one dataset store, in order, each with its type.
 
-    The type is a value of `census2_dataset_writer.ColType`, which the store format
+    The type is a value of `census2_sdk.store_format.ColType`, which the store format
     defines. The function reads the metadata of each column and leaves the cell values
     unread. It expects every column to be one of these types, and any other form stops
     the build.
@@ -263,7 +262,7 @@ def gene_nnz(
     The array must be `int64` with one value for each gene of `var`. A gene that the
     dataset did not measure must have zero, and no value can be above `n_obs`.
     """
-    name = census2_dataset_writer.gene_nnz_name(dataset_version_id)
+    name = store_format.gene_nnz_name(dataset_version_id)
     uri = posixpath.join(posixpath.dirname(store_uri.rstrip("/")), name)
     try:
         content = catalog.read(uri)
