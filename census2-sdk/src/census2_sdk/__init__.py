@@ -192,6 +192,8 @@ class Census:
         # The read of the reference comes before the pool, which makes the same check.
         if max_workers < 1:
             raise ValueError("max_workers must be greater than 0")
+        if isinstance(var_ids, str):
+            raise TypeError("var_ids must be a sequence of feature_id strings")
         canonical = _catalog.canonicalize(obs_filter)
         rows = _catalog.exclude(self.catalog, organism, canonical)
         _check_composition(rows, ORGANISMS[organism]["version"])
@@ -750,8 +752,6 @@ def _check_cell_key(obs: pd.DataFrame, store_uri: str) -> None:
 
 def _gene_positions(genes: pd.Index, var_ids: Sequence[str]) -> np.ndarray:
     """The positions in `genes` of the `feature_id`s of `var_ids`, in increasing order."""
-    if isinstance(var_ids, str):
-        raise TypeError("var_ids must be a sequence of feature_id strings")
     wanted = set(var_ids)
     unknown = sorted(wanted - set(genes))
     if unknown:
