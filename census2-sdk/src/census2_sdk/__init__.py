@@ -317,7 +317,8 @@ class Census:
 
         The frame is the `var` of a `get_anndata` result without `var_ids`. Every
         store of one organism holds the same reference (design 1.5), so the SDK
-        reads the `var` of one store. The frame leaves out the `measured` column, which describes one dataset.
+        reads the `var` of one store. The frame leaves out the `measured` column,
+        which describes one dataset.
 
         Every catalog row of the organism must record the gene reference version
         that the SDK pins. Sources that hold no store of the organism raise
