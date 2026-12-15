@@ -62,7 +62,6 @@ class Entry:
     key: str
     accessor: str  # get_anndata | get_obs | get_var | get_presence_matrix
     exercises: str
-    relied_on_by: tuple[str, ...]
     obs_filter: str | None = None
     var_filter: str | None = None
     layers: tuple[str, ...] = ("raw",)
@@ -80,7 +79,6 @@ CORPUS: tuple[Entry, ...] = (
         accessor="get_anndata",
         exercises="the narrowest documented filter: 431,901 cells across 10 datasets (1%), "
         "the low end of the fan-out range that decides store organization",
-        relied_on_by=("4.9", "5", "6", "13"),
         obs_filter="tissue_general == 'vasculature'",
         scope="human_non_spatial",
     ),
@@ -90,7 +88,6 @@ CORPUS: tuple[Entry, ...] = (
         exercises="the widest documented filter: 58,762,981 cells across 447 datasets (41%), "
         "the high end of the same fan-out range and the wide-filter case of the "
         "concurrency runs",
-        relied_on_by=("5", "6"),
         obs_filter="tissue_general in ['brain', 'lung']",
         scope="human_non_spatial",
     ),
@@ -99,7 +96,6 @@ CORPUS: tuple[Entry, ...] = (
         accessor="get_anndata",
         exercises="the two-column shape the SDK's own documentation uses (is_primary_data "
         "== True and tissue_general == X, a measured 9.2x cost cliff)",
-        relied_on_by=("4.9", "5", "6", "13"),
         obs_filter="is_primary_data == True and "
         "tissue_general_ontology_term_id == '{tissue_general_primary}'",
         scope="non_spatial",
@@ -109,7 +105,6 @@ CORPUS: tuple[Entry, ...] = (
         key="wmg_production",
         accessor="get_anndata",
         exercises="a real 4-column predicate at maximum fan-out; reads every gene, raw only",
-        relied_on_by=("5", "6"),
         obs_filter=WMG_FILTER,
         scope="non_spatial",
     ),
@@ -118,7 +113,6 @@ CORPUS: tuple[Entry, ...] = (
         accessor="get_anndata",
         exercises="selective read with a dictionary-encoded predicate, maximally scattered "
         "because rows are ordered by soma_joinid, not cell type",
-        relied_on_by=("4.9", "5", "6", "13"),
         obs_filter="cell_type_ontology_term_id == '{cell_type_ontology_term_id}'",
         pair="row_locality",
     ),
@@ -127,7 +121,6 @@ CORPUS: tuple[Entry, ...] = (
         accessor="get_anndata",
         exercises="the same shape against a near-contiguous row range, isolating scatter "
         "from volume; also the per-dataset identity read that Census 2 stores answer natively",
-        relied_on_by=("4.9", "6"),
         obs_filter="dataset_id == '{dataset_id}'",
         pair="row_locality",
     ),
@@ -135,7 +128,6 @@ CORPUS: tuple[Entry, ...] = (
         key="tissue_slice",
         accessor="get_anndata",
         exercises="large contiguous-ish read over a broad predicate",
-        relied_on_by=("5", "6"),
         obs_filter="tissue_general_ontology_term_id == '{tissue_general_ontology_term_id}'",
     ),
     # ---- gene-axis shapes
@@ -143,7 +135,6 @@ CORPUS: tuple[Entry, ...] = (
         key="single_gene_all_cells",
         accessor="get_anndata",
         exercises="worst-case sparse column access: one gene, every cell, no obs filter",
-        relied_on_by=("6",),
         var_filter="feature_id == '{feature_id_sample}'",
         scope="non_spatial",
     ),
@@ -152,7 +143,6 @@ CORPUS: tuple[Entry, ...] = (
         accessor="get_anndata",
         exercises="the cell_type_slice cells over ~100 genes, so column-spanning "
         "amplification separates from row selection",
-        relied_on_by=("6",),
         obs_filter="cell_type_ontology_term_id == '{cell_type_ontology_term_id}'",
         genes="subset",
         pair="column_locality",
@@ -166,7 +156,6 @@ CORPUS: tuple[Entry, ...] = (
         "made disease_ontology_term_id multi-valued too). The pin is one term. Census 1 "
         "compares strings, so its filter lists the joined values that hold the term. "
         "A stack with membership semantics takes the bare term",
-        relied_on_by=("6",),
         obs_filter="disease_ontology_term_id in {disease_ontology_term_id_matches}",
         scope="non_spatial",
     ),
@@ -175,7 +164,6 @@ CORPUS: tuple[Entry, ...] = (
         accessor="get_var",
         exercises="gene lookup by a non-unique feature_name must surface every colliding "
         "feature_id, not silently pick one",
-        relied_on_by=("6", "13"),
         var_filter="feature_name == '{colliding_feature_name}'",
         scope="non_spatial",
     ),
@@ -185,7 +173,6 @@ CORPUS: tuple[Entry, ...] = (
         accessor="get_anndata",
         exercises="raw and normalized together; spatial carries raw only, so layer sets "
         "genuinely differ by experiment",
-        relied_on_by=("4.9", "6"),
         obs_filter="cell_type_ontology_term_id == '{cell_type_ontology_term_id}'",
         layers=("raw", "normalized"),
         scope="non_spatial",
@@ -194,7 +181,6 @@ CORPUS: tuple[Entry, ...] = (
         key="spatial_cell_type",
         accessor="get_anndata",
         exercises="the spatial experiments' obs and X: three extra obs columns, raw only",
-        relied_on_by=("3", "4.9", "6"),
         obs_filter="cell_type_ontology_term_id == '{cell_type_ontology_term_id}'",
         scope="spatial",
     ),
@@ -204,7 +190,6 @@ CORPUS: tuple[Entry, ...] = (
         accessor="get_obs",
         exercises="a metadata-only read with a column projection: no X touched, which is "
         "the read the catalog excludes and the shape whose cost was measured per column",
-        relied_on_by=("5", "6"),
         obs_filter="cell_type_ontology_term_id == '{cell_type_ontology_term_id}'",
         obs_columns=(
             "cell_type_ontology_term_id",
@@ -217,14 +202,12 @@ CORPUS: tuple[Entry, ...] = (
         accessor="get_var",
         exercises="the full var frame: under Census 2 this is the pinned reference itself, "
         "so its content changes meaning between stacks",
-        relied_on_by=("4.9", "6"),
     ),
     Entry(
         key="presence_matrix",
         accessor="get_presence_matrix",
         exercises="the datasets x genes presence matrix: without it, 'not measured' and "
         "'measured as zero' are indistinguishable",
-        relied_on_by=("4", "5", "6"),
     ),
 )
 
@@ -256,7 +239,6 @@ class BoundQuery:
     accessor: str
     modality: str
     experiment: str
-    relied_on_by: tuple[str, ...]
     obs_filter: str | None
     var_filter: str | None
     layers: tuple[str, ...]
@@ -342,7 +324,6 @@ def expand(values: dict[str, Any] | None = None) -> list[BoundQuery]:
                         accessor=e.accessor,
                         modality=modality,
                         experiment=experiment,
-                        relied_on_by=e.relied_on_by,
                         obs_filter=obs_filter,
                         var_filter=var_filter,
                         layers=e.layers,
