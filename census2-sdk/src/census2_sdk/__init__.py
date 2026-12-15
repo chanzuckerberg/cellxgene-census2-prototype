@@ -189,6 +189,9 @@ class Census:
         unknown = sorted(set(layers) - {"normalized"})
         if unknown:
             raise ValueError(f"no layer {unknown}; the one layer is 'normalized'")
+        # The read of the reference comes before the pool, which makes the same check.
+        if max_workers < 1:
+            raise ValueError("max_workers must be greater than 0")
         canonical = _catalog.canonicalize(obs_filter)
         rows = _catalog.exclude(self.catalog, organism, canonical)
         _check_composition(rows, ORGANISMS[organism]["version"])
