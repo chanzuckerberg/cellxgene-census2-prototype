@@ -153,13 +153,18 @@ running tasks end but no new task starts, so `REPORT` does not run and the run p
 after-action report. A 100 dataset run lost its report to 10 such tasks, and a 103 dataset run
 stopped on one `aws s3 cp` that exited 1. As a result, `INGEST` retries any failure once, and an
 out-of-memory code up to `maxRetries`, and then ignores the task. The run continues, and `REPORT`
-reads the receipts that exist.
+reads the manifest and the receipts that exist.
 
-An ignored dataset has no receipt, and the run still succeeds. Compare the receipts with the
-manifest after a run. `trace.txt` lists each failed attempt as `FAILED`. If every task is ignored,
-`collect()` emits nothing, so `main.nf` fails the run. The strategy compares the attempt with
-`task.maxRetries`, because Nextflow ends the run when the strategy asks for a retry that
-`maxRetries` does not allow. `REPORT` keeps `'finish'`, so a failed check still fails the run.
+An ignored dataset has no receipt, and the run still succeeds. The run report lists every dataset of
+the manifest with its receipt. For a dataset with no receipt, the report gives a failure reason, and
+`no_receipt` names the dataset. Nextflow passes nothing from an ignored task to a later process, so
+the reason is one fixed text that says the task failed. The error itself is in the task log, and
+`trace.txt` lists each failed attempt as `FAILED` with its exit status.
+
+If every task is ignored, `collect()` emits nothing, so `main.nf` fails the run. The strategy
+compares the attempt with `task.maxRetries`, because Nextflow ends the run when the strategy asks
+for a retry that `maxRetries` does not allow. `REPORT` keeps `'finish'`, so a failed check still
+fails the run.
 
 A task that raises part way through a write leaves a partial store. anndata writes consolidated
 metadata last, so the absence of `consolidated_metadata` in the root `zarr.json` identifies one.
