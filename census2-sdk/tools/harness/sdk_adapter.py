@@ -8,9 +8,13 @@ form.
 
 The SDK takes equality and membership on the indexed catalog columns and on
 `dataset_id`. A query that it cannot express raises `Unsupported` with the reason, so
-the driver lists the query instead of a false difference. The SDK has no var filter.
-The adapter applies a var filter of one equality or membership clause to the result
-after the read. The notes of the answer say so.
+the driver lists the query instead of a false difference.
+
+A var filter is one equality or membership clause on a column of `var`. The adapter
+finds the genes of the clause in `get_var`. For a `get_anndata` query, it gives their
+`feature_id`s to the SDK as `var_ids`, so the SDK selects the genes. `get_var` takes
+no gene selection, so the adapter selects the genes of a `get_var` query after the
+read. The notes of that answer say so.
 
 A presence result is the matrix of `get_presence_matrix` in the order of the SDK. It
 also holds the `dataset_id` of each row and the `feature_id` of each column. The driver
@@ -20,7 +24,7 @@ aligns it with the Census 1 matrix by these labels.
 import ast
 import re
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -110,7 +114,10 @@ def _var_rows(var: pd.DataFrame, var_filter: str) -> np.ndarray:
     """The rows of `var` that one equality or membership clause selects."""
     match = CLAUSE.match(var_filter.strip())
     if match is None or match["column"] not in var.columns:
-        raise Unsupported(f"the SDK has no var filter: {var_filter!r}")
+        raise Unsupported(
+            "a var filter is one equality or membership clause on a column of "
+            f"var: {var_filter!r}"
+        )
     values = _values(match["value"])
     return var[match["column"]].astype(str).isin(values).to_numpy()
 
@@ -135,14 +142,14 @@ def answer(
         presence = census.get_presence_matrix(organism, max_workers=PRESENCE_WORKERS)
         matrix = sparse.csr_matrix(presence.to_numpy())
         return presence_arrays(matrix, presence.index, presence.columns), []
-    selected = "genes selected after the read; the SDK has no var filter"
     if query.accessor == "get_var":
         # The oracle runner does not clamp a `get_var` query, so the clamp does not apply.
         var = census.get_var(organism)
         if not query.var_filter:
             return canonicalize_frame("var", var), []
         kept = var[_var_rows(var, query.var_filter)]
-        return canonicalize_frame("var", kept), [selected]
+        note = "genes selected after the read; get_var takes no gene selection"
+        return canonicalize_frame("var", kept), [note]
 
     obs_filter = translate(query.obs_filter, pins) if query.obs_filter else {}
     clamped = set(clamp)
@@ -160,12 +167,13 @@ def answer(
         obs = census.get_obs(organism, obs_filter, column_names=columns)
         return canonicalize_frame("obs", obs), []
     layers = [name for name in query.layers if name != "raw"]
-    adata = census.get_anndata(organism, obs_filter, layers=layers)
-
-    notes = []
     if query.var_filter:
-        keep = _var_rows(cast("pd.DataFrame", adata.var), query.var_filter)
-        adata = adata[:, keep].copy()
-        notes.append(selected)
+        # The genes come from the reference. Thus a gene of the filter that the
+        # reference does not hold is a difference of the gene sets, and not an error.
+        var = census.get_var(organism)
+        var_ids = list(var.index[_var_rows(var, query.var_filter)])
+        adata = census.get_anndata(organism, obs_filter, var_ids=var_ids, layers=layers)
+    else:
+        adata = census.get_anndata(organism, obs_filter, layers=layers)
     adata.uns["x_layer_name"] = "raw"
-    return canonicalize_anndata(adata), notes
+    return canonicalize_anndata(adata), []

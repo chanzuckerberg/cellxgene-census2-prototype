@@ -152,7 +152,20 @@ nextflow_pipeline {
             assert workflow.trace.succeeded().size() == 2
             def receipts = path("$outputDir/stores").list().findAll { it.toString().endsWith(".json") }
             assert receipts.size() == 1
-            assert path("$outputDir/reports/ingestion_report.json").exists()
+            // The report lists both manifest datasets, in manifest order. The
+            // ignored dataset has a failure reason in place of a receipt.
+            def report = path("$outputDir/reports/ingestion_report.json")
+            assert report.exists()
+            def summary = new groovy.json.JsonSlurper().parse(report.toFile())
+            def missing = "00000000-0000-0000-0000-000000000000"
+            def served  = "3a9e07a3-57c2-449e-a2c6-aac02120c1fa"
+            assert summary.datasets == 2
+            assert summary.no_receipt == [missing]
+            assert summary.per_dataset*.dataset_version_id == [served, missing]
+            assert summary.per_dataset[0].receipt.dataset_version_id == served
+            assert !summary.per_dataset[0].containsKey("failure_reason")
+            assert summary.per_dataset[1].receipt == null
+            assert summary.per_dataset[1].failure_reason.contains("wrote no receipt")
         }
     }
 
