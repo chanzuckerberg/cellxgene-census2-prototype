@@ -546,7 +546,9 @@ def test_store_with_another_var_refused(
     prefix = tmp_path / "out"
     prefix.mkdir()
     for seed, dataset_id in enumerate(["ds-a", "ds-x"]):
-        var_ids = REFERENCE_IDS if dataset_id == "ds-a" else REFERENCE_IDS[::-1]
+        # The first gene keeps its position, and the other genes are in reverse order.
+        other = [REFERENCE_IDS[0], *REFERENCE_IDS[:0:-1]]
+        var_ids = REFERENCE_IDS if dataset_id == "ds-a" else other
         adata = make_store(
             dataset_id, 5, REFERENCE_IDS, ["lung"], ["normal"], seed, var_ids=var_ids
         )
@@ -555,6 +557,9 @@ def test_store_with_another_var_refused(
     census = census2_sdk.open_census([tmp_path / "catalog.parquet"])
     with pytest.raises(census2_sdk.SourceConflict, match="v-ds-x.zarr: var differs"):
         census.get_anndata("homo_sapiens")
+    # The two stores hold this gene, and the check still compares every gene.
+    with pytest.raises(census2_sdk.SourceConflict, match="v-ds-x.zarr: var differs"):
+        census.get_anndata("homo_sapiens", var_ids=REFERENCE_IDS[:1])
 
 
 def test_row_without_a_recorded_reference_refused(tmp_path: Path) -> None:
@@ -1163,6 +1168,83 @@ def test_full_gene_assay_uses_feature_length(tmp_path: Path) -> None:
     want = census1_normalized(X(result), full_gene, length, rounded=False)
     got = sp.csr_matrix(result.layers["normalized"])
     assert np.array_equal(got.toarray(), want.toarray())
+
+
+@pytest.mark.parametrize("max_workers", [1, 3])
+def test_var_ids_select_genes_in_reference_order(
+    corpus: dict[str, Path], max_workers: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The result equals the result with every gene, restricted to the named genes."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    obs_filter = {"tissue": ["lung", "kidney"]}  # selects all three stores
+    whole = census.get_anndata("homo_sapiens", obs_filter, layers=["normalized"])
+    # The SDK removes the other genes of a store before it concatenates the stores.
+    concat = anndata.concat
+    widths: list[int] = []
+
+    def recorded(parts: list[anndata.AnnData], **kwargs: Any) -> anndata.AnnData:
+        widths.extend(part.n_vars for part in parts)
+        return concat(parts, **kwargs)
+
+    monkeypatch.setattr(anndata, "concat", recorded)
+    # The argument is in another order than the reference and names one gene twice.
+    var_ids = [REFERENCE_IDS[i] for i in (7, 2, 15, 7)]
+    result = census.get_anndata(
+        "homo_sapiens",
+        obs_filter,
+        var_ids=var_ids,
+        layers=["normalized"],
+        max_workers=max_workers,
+    )
+    names = [REFERENCE_IDS[i] for i in (2, 7, 15)]
+    assert widths == [3, 3, 3]
+    assert list(result.var_names) == names
+    want = whole[:, names]
+    pd.testing.assert_frame_equal(
+        cast("pd.DataFrame", result.var), cast("pd.DataFrame", whole.var).loc[names]
+    )
+    pd.testing.assert_frame_equal(
+        cast("pd.DataFrame", result.obs), cast("pd.DataFrame", whole.obs)
+    )
+    assert X(result).dtype == X(whole).dtype and X(result).nnz
+    assert np.array_equal(X(result).toarray(), X(want).toarray())
+    layer = sp.csr_matrix(result.layers["normalized"])
+    assert np.array_equal(
+        layer.toarray(), sp.csr_matrix(want.layers["normalized"]).toarray()
+    )
+    assert result.uns["census2"] == whole.uns["census2"]
+    no_gene = census.get_anndata("homo_sapiens", obs_filter, var_ids=[])
+    assert no_gene.shape == (whole.n_obs, 0)
+
+
+def test_var_ids_must_name_genes_of_the_reference(corpus: dict[str, Path]) -> None:
+    census = census2_sdk.open_census([corpus["catalog"]])
+    var_ids = ["ENSG_Z", REFERENCE_IDS[0], "ENSG_A"]
+    for obs_filter in ({"tissue": "lung"}, {"tissue": "brain"}):  # cells, and none
+        with pytest.raises(ValueError, match=r"no feature_id \['ENSG_A', 'ENSG_Z'\]"):
+            census.get_anndata("homo_sapiens", obs_filter, var_ids=var_ids)
+    with pytest.raises(TypeError, match="var_ids"):
+        census.get_anndata("homo_sapiens", var_ids=REFERENCE_IDS[0])
+
+
+@pytest.mark.parametrize("obs_filter", [{"tissue": "brain"}, {"tissue_general": "x"}])
+def test_empty_result_holds_the_genes_of_var_ids(
+    corpus: dict[str, Path], obs_filter: dict[str, str]
+) -> None:
+    """An empty result has the named genes only, with or without an opened store."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    var_ids = [REFERENCE_IDS[9], REFERENCE_IDS[4]]
+    result = census.get_anndata(
+        "homo_sapiens", obs_filter, var_ids=var_ids, layers=["normalized"]
+    )
+    assert result.shape == (0, 2) and result.layers["normalized"].shape == (0, 2)
+    pd.testing.assert_frame_equal(
+        cast("pd.DataFrame", result.var),
+        census.get_var("homo_sapiens").loc[[REFERENCE_IDS[4], REFERENCE_IDS[9]]],
+    )
+    whole = census.get_anndata("homo_sapiens", obs_filter)
+    assert kinds(result.obs) == kinds(whole.obs)
+    assert X(result).dtype == X(whole).dtype
 
 
 def test_unknown_x_layer_is_refused(corpus: dict[str, Path]) -> None:
