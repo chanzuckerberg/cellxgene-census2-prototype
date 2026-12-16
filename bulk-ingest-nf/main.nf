@@ -58,9 +58,14 @@ workflow {
 
     INGEST(datasets, ch_config, ch_refdata)
 
-    // An ignored INGEST task writes no receipt. If every task is ignored,
-    // collect() emits nothing and REPORT does not run, so fail the run instead.
-    REPORT(INGEST.out.receipt.collect().ifEmpty { error "No INGEST task wrote a receipt" })
+    // An ignored INGEST task writes no receipt, so REPORT also reads the
+    // manifest and names each dataset that has no receipt. If every task is
+    // ignored, collect() emits nothing and REPORT does not run, so fail the run
+    // instead.
+    REPORT(
+        INGEST.out.receipt.collect().ifEmpty { error "No INGEST task wrote a receipt" },
+        file(params.manifest, checkIfExists: true)
+    )
 
     REPORT.out.report.view { "ingestion report: ${it}" }
 }

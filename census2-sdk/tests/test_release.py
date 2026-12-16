@@ -416,6 +416,10 @@ def test_a_release_gives_the_gene_totals_in_var(live: dict[str, Path]) -> None:
     for obs_filter in ({"tissue": "lung"}, {"tissue": "no such tissue"}):
         result = pinned.get_anndata("homo_sapiens", obs_filter)
         pd.testing.assert_frame_equal(cast("pd.DataFrame", result.var), var)
+    # A result with selected genes holds the totals of these genes.
+    picked = REFERENCE_IDS[3:8:2]
+    result = pinned.get_anndata("homo_sapiens", {"tissue": "lung"}, var_ids=picked)
+    pd.testing.assert_frame_equal(cast("pd.DataFrame", result.var), var.loc[picked])
 
 
 def test_the_presence_matrix_of_a_release_opens_no_dataset_store(

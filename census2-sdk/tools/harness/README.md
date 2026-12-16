@@ -128,9 +128,13 @@ The driver prints one line for each query:
 The adapter translates equality and membership clauses into the SDK's filter mapping and
 adds the clamp as a `dataset_id` filter. A `get_obs` query asks the SDK for the columns
 that the oracle runner asks Census 1 for. A `get_var` query has no clamp, as in the oracle
-runner. The SDK has no var filter, so the adapter applies a var filter of one equality or
-membership clause to the result after the read. A numeric or `!=` clause and a column
-that the catalog does not index are unsupported.
+runner. A numeric or `!=` clause and a column that the catalog does not index are
+unsupported.
+
+A var filter is one equality or membership clause on a column of `var`. The adapter finds
+the genes of the clause in `get_var`. For a `get_anndata` query, it gives their
+`feature_id`s to the SDK as `var_ids`, so the SDK selects the genes. `get_var` takes no
+gene selection, so the adapter selects the genes of a `get_var` query after the read.
 
 When a query selects no cell, each stack returns a result with zero rows. The driver
 compares the two results as it compares any other pair. Thus a column or a type that only
