@@ -205,11 +205,16 @@ def store_of(
     opts = {"allow_http": True} if str(p).startswith("http") else {}
     if os.environ.get("OBS_TIMEOUT"):
         opts["timeout"] = os.environ["OBS_TIMEOUT"]
-    if opts:
-        return zarr.storage.ObjectStore(
-            obstore.store.from_url(str(p), client_options=opts), read_only=True
-        )
-    return _store_of(p)
+    if not opts:
+        return _store_of(p)
+    store = zarr.storage.ObjectStore(
+        obstore.store.from_url(str(p), client_options=opts), read_only=True
+    )
+    if not bench_obs.LATENCY_S:
+        return store
+    from zarr.testing.store import LatencyStore  # needs pytest
+
+    return LatencyStore(store, get_latency=bench_obs.LATENCY_S)
 
 
 bench_obs.store_of = store_of

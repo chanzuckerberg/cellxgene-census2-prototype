@@ -232,10 +232,19 @@ def string_pa(values, mask, node):
     return pd.array(pa.array(values, mask=mask), dtype=pd.StringDtype(na_value=na))
 
 
+def pa_joinid(node, name) -> bool:
+    """The pyarrow route reads `values` and `mask`, which only a nullable string array has."""
+    return (
+        name == JOINID
+        and COLS == "sdk2"
+        and node.attrs.get("encoding-type") == "nullable-string-array"
+    )
+
+
 def read_one_sync(node, name, listed):
     if is_codes(node, name, listed):
         return from_codes(node["codes"][:], node, listed[name])
-    if name == JOINID and COLS == "sdk2":
+    if pa_joinid(node, name):
         return string_pa(
             ad.io.read_elem(node["values"]), ad.io.read_elem(node["mask"]), node
         )
@@ -251,7 +260,7 @@ def plan(node, name, listed):
             listed[name],
             bool(node.attrs.get("ordered", False)),
         )
-    if name == JOINID and COLS == "sdk2":
+    if pa_joinid(node, name):
         return (
             "pa",
             node["values"],

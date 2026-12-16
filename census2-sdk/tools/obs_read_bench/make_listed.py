@@ -36,7 +36,11 @@ if pick and pick.isdigit():
     frame = frame.head(int(pick))
 elif pick:
     with open(pick) as f:
-        frame = frame[frame["dataset_id"].astype(str).isin({ln.strip() for ln in f})]
+        wanted = {ln.strip() for ln in f if ln.strip()}
+    frame = frame[frame["dataset_id"].astype(str).isin(wanted)]
+    missing = sorted(wanted - set(frame["dataset_id"].astype(str)))
+    if missing:
+        raise SystemExit(f"the catalog lacks {len(missing)} of the datasets: {missing}")
 rows = frame.to_dict("records")
 out = {
     str(r["store_uri"]): {
