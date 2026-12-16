@@ -26,10 +26,15 @@ key `(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
 
 When no cell matches, `get_anndata` returns an AnnData with zero rows, and `get_obs`
 returns a DataFrame with zero rows. Both have the `obs` columns with their types. The
-AnnData also has the `var` of `get_var` and `uns["census2"]`.
+AnnData also has `var` and `uns["census2"]`.
 
 The stores hold only the counts. `layers=["normalized"]` adds the Census 1
 normalized values in `layers["normalized"]`, calculated on read.
+
+`var_ids` selects genes by `feature_id`. The result then holds only these genes in
+`var`, in `X`, and in each layer, in reference order.
+
+    adata = census.get_anndata("homo_sapiens", var_ids=["ENSG00000141510"])
 
 The writer projects each store onto the reference. Thus every selected store has
 the same genes in `var`. The SDK checks that every store has the same gene identifiers
@@ -144,14 +149,15 @@ class Census:
         organism: str,
         obs_filter: Filter | None = None,
         *,
+        var_ids: Sequence[str] | None = None,
         layers: Sequence[str] = (),
         max_workers: int = 1,
     ) -> anndata.AnnData:
         """Return the selected cells of `organism` as one AnnData.
 
         When no cell matches, the result has zero rows. It has the `obs` columns,
-        the `var` of `get_var`, each layer of `layers`, and `uns["census2"]`. If
-        the SDK opened stores, `obs` has the columns that all of them hold. If the
+        `var`, each layer of `layers`, and `uns["census2"]`. If the SDK opened
+        stores, `obs` has the columns that all of them hold. If the
         catalog excluded every store, `obs` has the columns of the store format,
         which `store_format.OBS_COLUMNS` lists. `var` then comes from a call to
         `get_var`.
@@ -159,9 +165,22 @@ class Census:
         The sources must hold a store of the organism. If they hold none, the call
         raises ValueError, as `get_var` and `get_obs` do.
 
+        `var_ids` names the genes of the result by `feature_id`, which is the index
+        of `get_var`. The result holds these genes in `var`, in `X`, and in each
+        layer. Without `var_ids`, the result holds every gene of the reference.
+
+        The genes are in reference order, and the SDK ignores the order and the
+        duplicates of `var_ids`. A `feature_id` that the reference does not hold
+        raises ValueError.
+
+        With `var_ids`, the SDK reads the same data from each store as without
+        it. It removes the other genes of a store before it concatenates the
+        stores, so the result with every gene does not exist in memory.
+
         `layers` names the layers to add next to the counts. The one layer is
         `normalized`, which the SDK calculates from the counts with the Census 1
-        algorithm, without its rounding (`census2_sdk.normalize`).
+        algorithm, without its rounding (`census2_sdk.normalize`). The SDK
+        calculates it from every gene of a cell, also with `var_ids`.
 
         `max_workers` is the largest number of stores that the SDK reads at the
         same time, and it must be a positive integer. The result is the same for
@@ -170,6 +189,11 @@ class Census:
         unknown = sorted(set(layers) - {"normalized"})
         if unknown:
             raise ValueError(f"no layer {unknown}; the one layer is 'normalized'")
+        # The read of the reference comes before the pool, which makes the same check.
+        if max_workers < 1:
+            raise ValueError("max_workers must be greater than 0")
+        if isinstance(var_ids, str):
+            raise TypeError("var_ids must be a sequence of feature_id strings")
         canonical = _catalog.canonicalize(obs_filter)
         rows = _catalog.exclude(self.catalog, organism, canonical)
         _check_composition(rows, ORGANISMS[organism]["version"])
@@ -177,28 +201,57 @@ class Census:
         records = cast("list[dict[str, Any]]", rows.to_dict("records"))
         uris = list(rows["store_uri"].astype(str))
         bucket_clients = _catalog.clients(uris)
+        # Each part carries only the var index. The stores record one reference
+        # version and one index, so the first store supplies the var columns. If
+        # the catalog excluded every store, `get_var` supplies them.
+        if records:
+            var = _read_var(records[0], bucket_clients)
+        else:
+            var = self.get_var(organism)
+        genes = var.index
+        kept = None if var_ids is None else _gene_positions(genes, var_ids)
+        if kept is not None and len(kept) == len(genes):
+            kept = None  # `var_ids` names every gene, so no store needs a copy
+
+        def read(row: dict[str, Any]) -> anndata.AnnData:
+            part = _read_store(row, canonical, layers, bucket_clients)
+            # Concatenation by position needs one `var`: every store's genes, in
+            # one order. The check compares every gene, also with `var_ids`.
+            if not part.var_names.equals(genes):
+                raise SourceConflict(
+                    f"{row['store_uri']}: var differs from {uris[0]}; the stores "
+                    "are not on one gene reference"
+                )
+            if kept is None:
+                return part
+            # The other genes of this store leave memory before the concatenation.
+            # A new AnnData keeps `obs` as read. A copy of a view changes the
+            # dtype of the categories in `obs`.
+            return anndata.AnnData(
+                X=cast("sp.csr_matrix", part.X)[:, kept],
+                obs=cast("pd.DataFrame", part.obs),
+                var=cast("pd.DataFrame", part.var).iloc[kept],
+                layers={
+                    name: cast("sp.csr_matrix", part.layers[name])[:, kept]
+                    for name in layers
+                },
+            )
+
         # The default is one store at a time. Raise it after the store-count benchmark.
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            parts = list(
-                pool.map(
-                    lambda row: _read_store(row, canonical, layers, bucket_clients),
-                    records,
-                )
-            )
-        _check_var(parts, uris)
+            parts = list(pool.map(read, records))
+        if kept is not None:
+            var = var.iloc[kept]
         if parts:
             # Zero-row parts stay in, so the obs schema is the columns that all
             # opened stores hold, also when no cell matches.
             result = anndata.concat(parts, join="inner")
             if not result.obs_names.is_unique:
                 raise SourceConflict("the cell key is not unique across the result")
-            # Each part carries only the var index. The stores record one reference
-            # version and one index, so the first store supplies the var columns.
-            result.var = _read_var(records[0], bucket_clients)
+            result.var = var
         else:
             # The catalog excluded every store. The counts are float32, as in the
             # CxG schema and in an empty result of Census 1.
-            var = self.get_var(organism)
             no_counts = sp.csr_matrix((0, len(var)), dtype=np.float32)
             result = anndata.AnnData(
                 X=no_counts,
@@ -269,9 +322,10 @@ class Census:
     def get_var(self, organism: str) -> pd.DataFrame:
         """Return the `var` of `organism`: the pinned gene reference, as the stores hold it.
 
-        The frame is the `var` of a `get_anndata` result. Every store of one organism
-        holds the same reference (design 1.5), so the SDK reads the `var` of one
-        store. The frame leaves out the `measured` column, which describes one dataset.
+        The frame is the `var` of a `get_anndata` result without `var_ids`. Every
+        store of one organism holds the same reference (design 1.5), so the SDK
+        reads the `var` of one store. The frame leaves out the `measured` column,
+        which describes one dataset.
 
         Every catalog row of the organism must record the gene reference version
         that the SDK pins. Sources that hold no store of the organism raise
@@ -553,7 +607,7 @@ def _read_store(
 ) -> anndata.AnnData:
     """The selected cells of one store. `X` holds the counts on the reference genes.
 
-    `var` holds only the index, the `feature_id`s, which is all that `_check_var`
+    `var` holds only the index, the `feature_id`s, which is all that `get_anndata`
     compares. `get_anndata` reads the var columns from one store. `layers` names
     the layers to calculate from the counts. `bucket_clients` holds the obstore clients
     of the query (`catalog.clients`).
@@ -696,17 +750,13 @@ def _check_cell_key(obs: pd.DataFrame, store_uri: str) -> None:
         raise ValueError(f"{store_uri}: observation_joinid is null or not unique")
 
 
-def _check_var(parts: list[anndata.AnnData], store_uris: list[str]) -> None:
-    """Concatenation by position needs one `var`: every store's genes, in one order."""
-    if not parts:
-        return
-    first = parts[0].var_names
-    for part, store_uri in zip(parts[1:], store_uris[1:], strict=True):
-        if not part.var_names.equals(first):
-            raise SourceConflict(
-                f"{store_uri}: var differs from {store_uris[0]}; the stores are not "
-                "on one gene reference"
-            )
+def _gene_positions(genes: pd.Index, var_ids: Sequence[str]) -> np.ndarray:
+    """The positions in `genes` of the `feature_id`s of `var_ids`, in increasing order."""
+    wanted = set(var_ids)
+    unknown = sorted(wanted - set(genes))
+    if unknown:
+        raise ValueError(f"the gene reference holds no feature_id {unknown}")
+    return np.flatnonzero(genes.isin(list(wanted)))
 
 
 # These limits are fixed. Tune them when stores change their row order or chunk size.
