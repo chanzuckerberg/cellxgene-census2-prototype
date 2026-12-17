@@ -127,13 +127,24 @@ The query API has layers, and each layer depends only on the layers before it:
    and the separator of the multi-valued columns: `census2_sdk.OBS_KINDS` gives the kinds of `obs`
    from the schema, and `get_var` gives the kinds of `var` from the dtypes of `var`. Every
    capability of the SDK works with the untyped refs of `A`, and the tests of the SDK use them.
+3. **The typed layer.** `census2_sdk.acc` gives typed refs of `obs`. Each typed ref class
+   subclasses the private ref base of `selectors.py`, and not the untyped `Ref`, so it has only
+   the predicates of its kind. Each typed method builds the node of the untyped method. The
+   core and `census2_sdk/__init__.py` do not import this module.
 
 The core owns the syntax and the analysis of a selector, and Narwhals owns the semantics and the
 evaluation. The core uses only the public API of Narwhals, with one Narwhals call for each
 operator. `analyze` and `compile` cover each node with an exhaustive `match` and `assert_never`, so
 mypy finds a node that a function does not handle. There is no fallback for an unknown node.
 `tests/test_core.py` checks the seams: no module of the SDK imports `narwhals._` or reads an
-attribute `nw._*`, and `selectors.py` imports nothing from `census2_sdk`.
+attribute `nw._*`, and `selectors.py` imports nothing from `census2_sdk`. `tests/test_acc.py`
+checks that `import census2_sdk` does not load `census2_sdk.acc`.
+
+mypy checks the typed layer through `# type: ignore[...]` lines in `tests/test_acc.py`. Strict
+mode reports an ignore that is not used, so each line must give its error. mypy recognizes
+`@deprecated` only with a string literal as the message. A comparison of a typed ref with a
+literal of another type, such as `acc.obs.tissue == 5`, is not an error of `==`: mypy uses `==`
+of the literal, and the result is a `bool`.
 
 `==` on a ref gives a `Compare` node, also when Python wants a bool, as in a dict lookup.
 `Compare.__bool__` then gives anndata's ref equality when the other side is a ref, and raises

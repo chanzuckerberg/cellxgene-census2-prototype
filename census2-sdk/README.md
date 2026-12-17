@@ -204,6 +204,34 @@ of stores opened is 0.
 The sources must hold a store of the organism. If they hold none, `get_anndata` and `get_obs` raise
 `ValueError`, as `get_var` does. `count_cells` returns 0 for that organism.
 
+### Typed columns (optional)
+
+`census2_sdk.acc` gives a typed ref for each `obs` column of the store format:
+
+```python
+from census2_sdk import acc
+
+lung_t_cells = (acc.obs.tissue == "lung") & acc.obs.cell_type.is_in(["T cell"])
+adata = census.get_anndata("homo_sapiens", lung_t_cells & (acc.obs.nnz >= 500))
+```
+
+A typed ref builds the same selector as the untyped ref of `A`, so the SDK takes it in the same
+way. The types add these checks for a type checker such as mypy:
+
+- An editor can complete the column names, and a type checker reports a column that the store
+  format does not name.
+- Each typed ref has only the predicates of its kind, so `acc.obs.tissue < 5` and
+  `acc.obs.disease.is_in([...])` are type errors.
+- `==` and `!=` with a literal on a multi-valued column raise `TypeError`, and mypy reports them
+  with the error code `deprecated`. Enable that code with `enable_error_code = ["deprecated"]`.
+- A comparison with a literal of another type, such as `acc.obs.tissue == 5`, has the type `bool`
+  for mypy, because mypy then uses `==` of the literal. Thus mypy reports it where a call takes the
+  selector.
+
+`acc.obs["leiden"]` gives the untyped ref `A.obs["leiden"]`. The store format has no schema for
+`var` yet, so `A.var` names the `var` columns. The SDK does not import `census2_sdk.acc`, and the
+core works without it.
+
 ## Read `obs` only
 
 ```python
