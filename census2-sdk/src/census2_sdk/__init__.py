@@ -22,7 +22,9 @@ has the columns that all selected stores hold. `uns["census2"]` has the sources,
 releases among them, the number of catalog rows for the organism, and the number of
 stores opened. The cell
 key `(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
-`<dataset_id>_<observation_joinid>`.
+`<dataset_id>_<observation_joinid>`. In a store, the index of `obs`
+(`CELL_KEY`) holds the `observation_joinid` of each cell. The SDK reads the cell key
+from that index.
 
 When no cell matches, `get_anndata` returns an AnnData with zero rows, and `get_obs`
 returns a DataFrame with zero rows. Both have the `obs` columns with their types. The
@@ -88,7 +90,7 @@ from census2_sdk import normalize as _normalize
 from census2_sdk import release as _release
 from census2_sdk.catalog import CanonicalFilter, Filter, members, open_store, unrecorded
 from census2_sdk.gene_reference import ORGANISMS
-from census2_sdk.store_format import MEASURED_COLUMN, OBS_COLUMNS, ColType
+from census2_sdk.store_format import MEASURED_COLUMN, OBS_COLUMNS, OBS_INDEX, ColType
 
 __all__ = [
     "Census",
@@ -97,6 +99,10 @@ __all__ = [
 ]
 
 PathLike = str | os.PathLike[str]
+
+# The name of the index of a store's `obs`. The index holds the
+# `observation_joinid` of each cell.
+CELL_KEY = OBS_INDEX
 
 
 class SourceConflict(ValueError):
@@ -162,10 +168,10 @@ class Census:
 
         When no cell matches, the result has zero rows. It has the `obs` columns,
         `var`, each layer of `layers`, and `uns["census2"]`. If the SDK opened
-        stores, `obs` has the columns that all of them hold. If the
-        catalog excluded every store, `obs` has the columns of the store format,
-        which `store_format.OBS_COLUMNS` lists. `var` then comes from a call to
-        `get_var`.
+        stores, `obs` has the columns that all of them hold. If the catalog
+        excluded every store, `obs` has the columns of the store format. These
+        are the columns that `store_format.OBS_COLUMNS` lists, and then the cell
+        key (`CELL_KEY`) as a string column. `var` then comes from a call to `get_var`.
 
         The sources must hold a store of the organism. If they hold none, the call
         raises ValueError, as `get_var` and `get_obs` do.
@@ -292,7 +298,8 @@ class Census:
 
         `column_names` names the columns of the result, in that order. From each
         store, the SDK then reads only these columns, the filter columns,
-        `dataset_id`, and `observation_joinid`. A store without a named column
+        `dataset_id`, and the index, which holds the `observation_joinid`. A
+        store without a named column
         raises ValueError. Without `column_names`, the result has the columns that
         all opened stores hold. If the catalog excluded every store, the columns
         are those of the store format, and a name outside them raises ValueError.
@@ -521,18 +528,26 @@ def _read_obs(
 
     The index is the cell key, `<dataset_id>_<observation_joinid>`, and it has no
     name. `column_names` names the columns of the frame. Without it, the frame has
-    every column of the store.
+    every column of the store, and then `observation_joinid`.
+
+    In a store, the index of `obs` holds the `observation_joinid` of each cell,
+    under the name `CELL_KEY`. The frame holds it as a column. The index of
+    the store must have that name, and the SDK identifies the cell key by it.
     """
     store_uri = str(row["store_uri"])
     obs_group = group["obs"]
     if not isinstance(obs_group, zarr.Group):
         raise TypeError(f"{store_uri}: obs must be an encoded dataframe")
-    # To read obs faster, the SDK decodes the two per-cell string columns only
-    # where the result needs them. It does not read the index (the source cell
-    # names), because the result replaces the index with the cell key. It reads
-    # the cell key after the filter, for the kept cells only.
-    columns = cast("list[str]", obs_group.attrs["column-order"])
-    key = "observation_joinid"
+    index = obs_group.attrs.get("_index")
+    if index != CELL_KEY:
+        raise ValueError(
+            f"{store_uri}: the index of obs is {index!r}, and the SDK reads the "
+            f"cell key from an index with the name {CELL_KEY}"
+        )
+    # The index is the one string array of a cell. To read obs faster, the SDK
+    # reads it after the filter, and it makes strings for the kept cells only.
+    key = CELL_KEY
+    columns = [*cast("list[str]", obs_group.attrs["column-order"]), key]
     named = columns if column_names is None else list(dict.fromkeys(column_names))
     absent = sorted(set(named) - set(columns))
     if absent:
@@ -551,8 +566,7 @@ def _read_obs(
     _check_dataset_id(obs, dataset_id, store_uri)
     keep = np.flatnonzero(_mask(obs, obs_filter))
     obs = obs.iloc[keep].copy()
-    if key in columns:
-        obs[key] = _read_column_rows(obs_group[key], keep)
+    obs[key] = _read_column_rows(obs_group[key], keep)
     _check_cell_key(obs, store_uri)
     # pandas gives the index the name of the key column. `write_h5ad` refuses an
     # index name that is also a column with other values, so the index has no name.
@@ -567,18 +581,18 @@ _STRING = pd.StringDtype(na_value=np.nan)
 def _empty_obs(column_names: Sequence[str] | None = None) -> pd.DataFrame:
     """The `obs` of a result without a cell, for a query that opened no store.
 
-    The columns and their types come from `store_format.OBS_COLUMNS`, and the dtypes
-    are those that a read of a store gives. `column_names` names the columns of the
-    frame, as in `_read_obs`.
+    The columns and their types come from `OBS_COLUMNS` of the store format, and the
+    dtypes are those that a read of a store gives. The cell key follows them as the
+    column `CELL_KEY`, as in `_read_obs`. `column_names` names the columns of the frame.
     """
-    types = dict(OBS_COLUMNS)
-    named = list(types) if column_names is None else list(dict.fromkeys(column_names))
-    absent = sorted(set(named) - set(types))
+    columns = {name: _empty_column(col_type) for name, col_type in OBS_COLUMNS}
+    columns[CELL_KEY] = pd.array([], dtype=_STRING)
+    named = list(columns) if column_names is None else list(dict.fromkeys(column_names))
+    absent = sorted(set(named) - set(columns))
     if absent:
         raise ValueError(f"obs has no column {absent}")
     return pd.DataFrame(
-        {name: _empty_column(types[name]) for name in named},
-        index=pd.Index([], dtype=_STRING),
+        {name: columns[name] for name in named}, index=pd.Index([], dtype=_STRING)
     )
 
 
@@ -586,8 +600,6 @@ def _empty_column(col_type: ColType) -> pd.api.extensions.ExtensionArray | np.nd
     """No value of one `obs` column, in the dtype that a read of a store gives."""
     if col_type is ColType.CATEGORY:
         return pd.Categorical([], categories=pd.Index([], dtype=_STRING))
-    if col_type is ColType.STRING:
-        return pd.array([], dtype=_STRING)
     # The other types name their NumPy dtype.
     return np.array([], dtype=col_type.value)
 
@@ -746,13 +758,11 @@ def _read_column_rows(node: zarr.Array[Any] | zarr.Group, rows: np.ndarray) -> A
 
 
 def _check_cell_key(obs: pd.DataFrame, store_uri: str) -> None:
-    """Design 1.6: the kept cells' `observation_joinid` is present, non-null, and unique.
+    """Design 1.6: the kept cells' `observation_joinid` is non-null and unique.
 
     The writer checks every cell of the store.
     """
-    if "observation_joinid" not in obs.columns:
-        raise ValueError(f"{store_uri}: obs has no observation_joinid column")
-    joinid = obs["observation_joinid"]
+    joinid = obs[CELL_KEY]
     if bool(joinid.isna().any()) or not joinid.astype(str).is_unique:
         raise ValueError(f"{store_uri}: observation_joinid is null or not unique")
 

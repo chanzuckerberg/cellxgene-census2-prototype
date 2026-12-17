@@ -86,8 +86,6 @@ from census2_sdk import catalog, release, store_format
 
 MEASURED = store_format.MEASURED_COLUMN
 ColType = store_format.ColType
-# The anndata encodings of a column of strings.
-_STRING_ENCODINGS = ("string-array", "nullable-string-array")
 # The schema of the cell `obs`: the name and the type of each column, in order.
 ObsSchema = list[tuple[str, str]]
 
@@ -186,8 +184,6 @@ def obs_schema(store_uri: str, obs: zarr.Group) -> ObsSchema:
         dtype = str(node.dtype) if isinstance(node, zarr.Array) else None
         if encoding == "categorical":
             col_type = ColType.CATEGORY
-        elif encoding in _STRING_ENCODINGS:
-            col_type = ColType.STRING
         elif encoding == "array" and dtype in ("bool", "int64", "float64"):
             col_type = ColType(dtype)
         else:

@@ -75,7 +75,7 @@ releases/2026-09-01/
   of these arrays is a single chunk, so the SDK reads the catalog in a few requests.
 - `uns["cell_obs_schema"]` is a table with one row per `obs` column of a dataset store, in column
   order. The index is the column name, and `type` is the column type in the store format:
-  `category`, `bool`, `string`, `int64`, or `float64` (`census2_sdk.store_format.ColType`). The table
+  `category`, `bool`, `int64`, or `float64` (`census2_sdk.store_format.ColType`). The table
   is there for later SDK work.
 - The builder reads this schema from each dataset store's metadata. It expects every dataset store
   of an organism to have the same columns, with the same types, in the same order. A mismatch stops
@@ -133,8 +133,10 @@ The result holds:
   Census 1 does, so they differ from Census 1 by less than 2^-15 relative.
 - `var`, the pinned gene reference for the organism (GENCODE v48 for human, 78,894 genes). With
   `var_ids`, `var` holds the selected genes only.
-- `obs`, the columns that all selected stores hold, which include `dataset_id` and
-  `observation_joinid`
+- `obs`, the columns that all selected stores hold, which include `dataset_id`, and then
+  `observation_joinid`. A store holds the `observation_joinid` of each cell as the index of its
+  `obs`, and the SDK reads the cell key from that index. A store with another index raises
+  `ValueError`.
 - `obs_names`, `<dataset_id>_<observation_joinid>`. The index has no name, so `write_h5ad` and
   `write_zarr` accept the result.
 - `uns["census2"]`, the sources, the releases among them, the count of catalog rows for the
@@ -162,8 +164,8 @@ the number of selected genes.
 When no cell matches, `get_anndata` returns an AnnData with zero rows, as Census 1 does. The result
 has the `obs` columns with their types, the `var` above, each layer of `layers`, and
 `uns["census2"]`. If the catalog excluded every store, the SDK opens no store for cells. The `obs`
-columns then come from the store format (`OBS_COLUMNS` of `census2_sdk.store_format`), and the count
-of stores opened is 0.
+columns then come from the store format: the columns of `OBS_COLUMNS` in `census2_sdk.store_format`,
+and then `observation_joinid` as a string column. The count of stores opened is 0.
 
 The sources must hold a store of the organism. If they hold none, `get_anndata` and `get_obs` raise
 `ValueError`, as `get_var` does. `count_cells` returns 0 for that organism.
@@ -182,7 +184,8 @@ the `obs` of the result of `get_anndata` for the same filter, and the SDK applie
 When no cell matches, `get_obs` returns a frame with zero rows and the same columns.
 
 `column_names` names the columns of the result, in that order. From each store, the SDK then reads
-only these columns, the filter columns, `dataset_id`, and `observation_joinid`. A store without a
+only these columns, the filter columns, `dataset_id`, and the index, which holds the
+`observation_joinid`. A store without a
 named column raises `ValueError`.
 
 ## Read `var`

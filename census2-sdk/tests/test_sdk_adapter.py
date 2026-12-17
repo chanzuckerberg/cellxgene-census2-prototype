@@ -353,7 +353,8 @@ def stores(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
 def _lung_obs(stores: pathlib.Path) -> pd.DataFrame:
     """The lung cells of the `LUNG` stores, as the Census 1 side of `OBS_QUERY`."""
     frames = [ad.read_zarr(stores / "out" / f"v-{d}.zarr").obs for d in LUNG]
-    obs = pd.concat(cast("list[pd.DataFrame]", frames))
+    # The index of a store's `obs` is the `observation_joinid`.
+    obs = pd.concat(cast("list[pd.DataFrame]", frames)).reset_index()
     columns = ["dataset_id", "observation_joinid", *OBS_QUERY.obs_columns]
     return obs.loc[obs["tissue"].astype(str) == "lung", columns]
 
@@ -452,10 +453,13 @@ def test_an_empty_answer_has_the_canonical_types_of_the_store_format(
     want: dict[str, str] = {}
     col_type = census2_dataset_writer.ColType
     for name, kind in census2_dataset_writer.OBS_COLUMNS:
-        if kind in (col_type.CATEGORY, col_type.STRING):
+        if kind is col_type.CATEGORY:
             want[f"obs.{name}.offsets"], want[f"obs.{name}.bytes"] = "uint64", "uint8"
         else:
             want[f"obs.{name}"] = kind.value
+    # The cell key of the store's index is a string column of an answer.
+    key = census2_dataset_writer.OBS_INDEX
+    want[f"obs.{key}.offsets"], want[f"obs.{key}.bytes"] = "uint64", "uint8"
     assert got == want
     for layer in ("raw", "normalized"):
         assert arrays[f"X.{layer}.data"].dtype == np.float32

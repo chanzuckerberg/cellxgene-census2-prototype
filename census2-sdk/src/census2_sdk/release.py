@@ -31,7 +31,7 @@ Each organism store describes the datasets of that organism in three places:
 
 `uns[CELL_OBS_SCHEMA]` describes the cell-level `obs` of the dataset stores. It is a
 table with one row per `obs` column, in column order. The index is the column name, and
-`type` is the column type in the store format: `category`, `bool`, `string`, `int64`, or
+`type` is the column type in the store format: `category`, `bool`, `int64`, or
 `float64`. The table is there for later SDK work, and the SDK does not read it today.
 
 Each array in `obs`, `obsm`, and `uns` is a single chunk, so it is a single file. zarr

@@ -762,7 +762,6 @@ def test_the_store_holds_the_schema_of_the_cell_obs(live: dict[str, Path]) -> No
         ("disease", "category"),
         ("assay_ontology_term_id", "category"),
         ("is_primary_data", "bool"),
-        ("observation_joinid", "string"),
     ]
     assert set(schema["type"]) <= {t.value for t in census2_dataset_writer.ColType}
 
@@ -775,7 +774,6 @@ def test_the_schema_names_each_column_type_of_the_store_format(
         {
             "cell_type": pd.Categorical(["b", "a", "b"]),
             "is_primary_data": np.array([True, False, True]),
-            "observation_joinid": pd.array(["x", "y", "z"]),
             "nnz": np.arange(3, dtype=np.int64),
             "raw_sum": np.arange(3, dtype=np.float64),
         },
@@ -788,12 +786,21 @@ def test_the_schema_names_each_column_type_of_the_store_format(
     assert schema == [
         ("cell_type", "category"),
         ("is_primary_data", "bool"),
-        ("observation_joinid", "string"),
         ("nnz", "int64"),
         ("raw_sum", "float64"),
     ]
     types = [t.value for t in census2_dataset_writer.ColType]
     assert sorted(col_type for _, col_type in schema) == sorted(types)
+
+
+def test_a_string_column_stops_the_build(tmp_path: Path) -> None:
+    """The cell key is the `obs` index, so each column type is categorical, boolean, or numeric."""
+    obs = pd.DataFrame({"barcode": pd.array(["x", "y"])}, index=["c0", "c1"])
+    anndata.AnnData(obs=obs).write_zarr(tmp_path / "store.zarr")
+    group = zarr.open_group(tmp_path / "store.zarr", mode="r")["obs"]
+    assert isinstance(group, zarr.Group)
+    with pytest.raises(ValueError, match="the obs column barcode is"):
+        build_release.obs_schema("store.zarr", group)
 
 
 def test_the_builder_reads_no_cell_value_of_obs(live: dict[str, Path]) -> None:
