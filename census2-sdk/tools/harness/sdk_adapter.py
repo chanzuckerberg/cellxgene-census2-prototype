@@ -1,20 +1,19 @@
 """The Census 2 SDK as the stack under test of the validation harness.
 
 `answer` takes one bound corpus query and the clamp of its recorded Census 1 result. It
-translates the query's TileDB-SOMA `value_filter` into the SDK's filter mapping. It runs
+translates the query's TileDB-SOMA `value_filter` into an SDK selector. It runs
 `get_anndata`, `get_obs`, `get_var`, or `get_presence_matrix` over the catalog and returns
 the canonical arrays of the result. The comparator then reads the two sides in the same
 form.
 
-The SDK takes equality and membership on the indexed catalog columns and on
-`dataset_id`. A query that it cannot express raises `Unsupported` with the reason, so
-the driver lists the query instead of a false difference.
+The adapter translates a conjunction of equality and membership clauses on the `obs`
+columns of the store format, and one on the `var` columns. A query outside that
+grammar, or one that the SDK refuses before it opens a store, raises `Unsupported`
+with the reason. The driver then lists the query instead of a false difference.
 
-A var filter is one equality or membership clause on a column of `var`. The adapter
-finds the genes of the clause in `get_var`. For a `get_anndata` query, it gives their
-`feature_id`s to the SDK as `var_ids`, so the SDK selects the genes. `get_var` takes
-no gene selection, so the adapter selects the genes of a `get_var` query after the
-read. The notes of that answer say so.
+A var filter gives a selector for `get_var`, and the SDK selects the genes. For a
+`get_anndata` query, the adapter gives the `feature_id`s of these genes to the SDK as
+`var_ids`.
 
 A presence result is the matrix of `get_presence_matrix` in the order of the SDK. It
 also holds the `dataset_id` of each row and the `feature_id` of each column. The driver
@@ -22,16 +21,18 @@ aligns it with the Census 1 matrix by these labels.
 """
 
 import ast
+import functools
+import operator
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
-import numpy as np
-import pandas as pd
 from scipy import sparse
 
 import census2_sdk
+from census2_sdk import A
 from census2_sdk.gene_reference import ORGANISMS
+from census2_sdk.selectors import Kind, Selector, Truth
 from harness.canonical import (
     Arrays,
     canonicalize_anndata,
@@ -50,12 +51,13 @@ class Unsupported(Exception):
     """The SDK cannot express this query. The message names the reason."""
 
 
-def _values(text: str) -> list[str]:
+def _values(text: str) -> list[Any]:
+    """The literal values of a clause, such as `'lung'`, `True`, or a list of them."""
     try:
         value = ast.literal_eval(text)
     except (SyntaxError, ValueError) as error:
         raise Unsupported(f"the filter value is not a literal: {text!r}") from error
-    return [str(v) for v in (value if isinstance(value, list) else [value])]
+    return value if isinstance(value, list) else [value]
 
 
 def clauses(value_filter: str) -> list[str]:
@@ -84,42 +86,64 @@ def clauses(value_filter: str) -> list[str]:
     return [p.strip() for p in parts]
 
 
-def translate(value_filter: str, pins: dict[str, Any]) -> dict[str, list[str]]:
-    """The SDK filter mapping of a conjunction of equality and membership clauses.
+def translate(value_filter: str, pins: dict[str, Any]) -> Selector:
+    """The selector of a conjunction of equality and membership clauses on `obs`.
 
-    A multi-valued column takes the bare term of the pin. The Census 1 filter lists the
-    joined values that hold the term (`<column>_matches` in the pins), because Census 1
-    compares the whole string.
+    Each clause names one obs column and its literal values. A boolean column takes
+    the bare ref for `== True` and its negation for `== False`. A multi-valued column
+    takes the bare term of the pin, and a cell matches when the term is a member of
+    its value. The Census 1 filter lists the joined values that hold the term
+    (`<column>_matches` in the pins), because Census 1 compares the whole string.
     """
-    mapping: dict[str, list[str]] = {}
+    terms: list[Selector] = []
+    for column, values in _clauses(value_filter):
+        if column in census2_sdk.store_format.MULTIVALUED:
+            if values != pins.get(f"{column}_matches"):
+                raise Unsupported(f"no bare term is pinned for {column} = {values}")
+            terms.append(A.obs[column].has_any([pins[column]]))
+        elif census2_sdk.OBS_KINDS.get(column) is Kind.BOOL:
+            terms.append(_truth(column, values))
+        else:
+            terms.append(A.obs[column].is_in(values))
+    return functools.reduce(operator.and_, terms)
+
+
+def _truth(column: str, values: list[Any]) -> Selector:
+    """The selector of a clause on a boolean column: the bare ref, or its negation."""
+    wanted = set(values)
+    if wanted == {True}:
+        return Truth(A.obs[column])
+    if wanted == {False}:
+        return ~A.obs[column]
+    raise Unsupported(f"a boolean column takes True or False: {column} in {values}")
+
+
+def translate_var(var_filter: str, columns: Iterable[str]) -> Selector:
+    """The selector of a conjunction of equality and membership clauses on `var`.
+
+    `columns` names the columns of `var`, and a clause on another column raises
+    `Unsupported`.
+    """
+    held = set(columns)
+    terms: list[Selector] = []
+    for column, values in _clauses(var_filter):
+        if column not in held:
+            raise Unsupported(f"var has no column {column!r}: {var_filter!r}")
+        terms.append(A.var[column].is_in(values))
+    return functools.reduce(operator.and_, terms)
+
+
+def _clauses(value_filter: str) -> list[tuple[str, list[Any]]]:
+    """The column and the values of each clause of a conjunction."""
+    parsed = []
     for clause in clauses(value_filter):
         match = CLAUSE.match(clause)
         if match is None:
             raise Unsupported(
-                f"the SDK filter takes equality and membership only: {clause!r}"
+                f"the adapter takes equality and membership only: {clause!r}"
             )
-        column, values = match["column"], _values(match["value"])
-        if column in census2_sdk.catalog.MULTIVALUED:
-            if values != pins.get(f"{column}_matches"):
-                raise Unsupported(f"no bare term is pinned for {column} = {values}")
-            values = [pins[column]]
-        # A conjunction keeps the values that every clause of the column accepts.
-        if column in mapping:
-            values = [v for v in mapping[column] if v in values]
-        mapping[column] = values
-    return mapping
-
-
-def _var_rows(var: pd.DataFrame, var_filter: str) -> np.ndarray:
-    """The rows of `var` that one equality or membership clause selects."""
-    match = CLAUSE.match(var_filter.strip())
-    if match is None or match["column"] not in var.columns:
-        raise Unsupported(
-            "a var filter is one equality or membership clause on a column of "
-            f"var: {var_filter!r}"
-        )
-    values = _values(match["value"])
-    return var[match["column"]].astype(str).isin(values).to_numpy()
+        parsed.append((match["column"], _values(match["value"])))
+    return parsed
 
 
 def answer(
@@ -142,23 +166,20 @@ def answer(
         presence = census.get_presence_matrix(organism, max_workers=PRESENCE_WORKERS)
         matrix = sparse.csr_matrix(presence.to_numpy())
         return presence_arrays(matrix, presence.index, presence.columns), []
+    var_filter = None
+    if query.var_filter:
+        var_filter = translate_var(query.var_filter, census.get_var(organism).columns)
     if query.accessor == "get_var":
         # The oracle runner does not clamp a `get_var` query, so the clamp does not apply.
-        var = census.get_var(organism)
-        if not query.var_filter:
-            return canonicalize_frame("var", var), []
-        kept = var[_var_rows(var, query.var_filter)]
-        note = "genes selected after the read; get_var takes no gene selection"
-        return canonicalize_frame("var", kept), [note]
+        var = census.get_var(organism, var_filter)
+        return canonicalize_frame("var", var), []
 
-    obs_filter = translate(query.obs_filter, pins) if query.obs_filter else {}
-    clamped = set(clamp)
-    if "dataset_id" in obs_filter:
-        clamped &= set(obs_filter["dataset_id"])
-    obs_filter["dataset_id"] = sorted(clamped)
-    try:  # the SDK refuses a column that the catalog does not index
-        census2_sdk.catalog.canonicalize(obs_filter)
-    except ValueError as error:
+    obs_filter: Selector = A.obs["dataset_id"].is_in(sorted(clamp))
+    if query.obs_filter:
+        obs_filter = translate(query.obs_filter, pins) & obs_filter
+    try:  # the SDK refuses a column outside the store format, or a predicate of a kind
+        census2_sdk.selectors.analyze(obs_filter, "obs", census2_sdk.OBS_KINDS)
+    except (TypeError, ValueError) as error:
         raise Unsupported(str(error)) from error
     # Any other error of the read is a defect of the stores or the SDK, so it fails the run.
     if query.accessor == "get_obs":
@@ -167,11 +188,10 @@ def answer(
         obs = census.get_obs(organism, obs_filter, column_names=columns)
         return canonicalize_frame("obs", obs), []
     layers = [name for name in query.layers if name != "raw"]
-    if query.var_filter:
+    if var_filter is not None:
         # The genes come from the reference. Thus a gene of the filter that the
         # reference does not hold is a difference of the gene sets, and not an error.
-        var = census.get_var(organism)
-        var_ids = list(var.index[_var_rows(var, query.var_filter)])
+        var_ids = list(census.get_var(organism, var_filter).index)
         adata = census.get_anndata(organism, obs_filter, var_ids=var_ids, layers=layers)
     else:
         adata = census.get_anndata(organism, obs_filter, layers=layers)

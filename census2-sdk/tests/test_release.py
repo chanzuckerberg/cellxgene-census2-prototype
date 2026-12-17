@@ -36,7 +36,8 @@ from test_sdk import (
 )
 
 import census2_sdk
-from census2_sdk import catalog, release
+from census2_sdk import A, catalog, release
+from census2_sdk.selectors import SelectorLike
 
 NAME = "2026-09-01"
 
@@ -118,9 +119,13 @@ def test_a_manifest_gives_the_results_of_the_live_catalog(
     pinned = census2_sdk.open_census([manifest])
     current = census2_sdk.open_census([live["catalog"]])
 
-    result = query(pinned, {"tissue": "lung"})
-    same(result, query(current, {"tissue": "lung"}))
-    for obs_filter in (None, {"tissue": "lung"}, {"disease": "flu"}):
+    result = query(pinned, A.obs["tissue"] == "lung")
+    same(result, query(current, A.obs["tissue"] == "lung"))
+    for obs_filter in (
+        None,
+        A.obs["tissue"] == "lung",
+        A.obs["disease"].has_any(["flu"]),
+    ):
         want = current.count_cells("homo_sapiens", obs_filter)
         assert pinned.count_cells("homo_sapiens", obs_filter) == want
     assert pinned.count_cells("homo_sapiens") == 75
@@ -130,7 +135,7 @@ def test_a_manifest_gives_the_results_of_the_live_catalog(
     assert result.uns["census2"]["sources"] == [str(manifest)]
     assert result.uns["census2"]["stores_in_catalog"] == 3
     # A catalog is not a release.
-    assert query(current, {"tissue": "lung"}).uns["census2"]["releases"] == {}
+    assert query(current, A.obs["tissue"] == "lung").uns["census2"]["releases"] == {}
 
 
 def test_a_manifest_and_a_catalog_compose(
@@ -145,7 +150,7 @@ def test_a_manifest_and_a_catalog_compose(
     )
 
     assert census.count_cells("homo_sapiens") == 75 + 8
-    result = query(census, {})
+    result = query(census, None)
     assert result.n_obs == 75 + 8
     assert set(result.obs["dataset_id"]) == {*STORES, "ds-lab"}
     assert result.uns["census2"]["stores_opened"] == 4
@@ -381,7 +386,7 @@ def test_a_missing_store_fails_the_query(live: dict[str, Path]) -> None:
         for part in (str(store), "ds-b", str(manifest)):
             assert part in str(error.value)
     # A query that excludes the dataset does not open its store.
-    assert query(census, {"dataset_id": "ds-a"}).n_obs == 30
+    assert query(census, A.obs["dataset_id"] == "ds-a").n_obs == 30
 
 
 # --- the release builder -------------------------------------------------------
@@ -447,7 +452,12 @@ def test_a_release_gives_the_rows_and_the_counts_of_the_live_catalog(
     counts = plain(current._cell_counts())
     assert plain(pinned._cell_counts()) == counts
     assert sum(counts["n_cells"]) == 75
-    for obs_filter in (None, {"tissue": "lung"}, {"disease": "flu"}):
+    selectors: list[SelectorLike | None] = [
+        None,
+        A.obs["tissue"] == "lung",
+        A.obs["disease"].has_any(["flu"]),
+    ]
+    for obs_filter in selectors:
         want = current.count_cells("homo_sapiens", obs_filter)
         assert pinned.count_cells("homo_sapiens", obs_filter) == want
 
@@ -479,7 +489,7 @@ def test_open_census_reads_only_the_files_of_the_catalog_rows(
     # The first count reads the one cell count file, and the next count reuses it.
     assert census.count_cells("homo_sapiens") == 75
     assert read[1:] == [[f"{store}/uns/{release.CELL_COUNTS}/c/0/0"]]
-    assert census.count_cells("homo_sapiens", {"tissue": "kidney"}) == 20
+    assert census.count_cells("homo_sapiens", A.obs["tissue"] == "kidney") == 20
     assert len(read) == 2
 
 
@@ -492,7 +502,7 @@ def test_a_release_at_a_remote_location_is_read_through_obstore(
     monkeypatch.setattr(catalog, "REMOTE_SCHEMES", schemes)
     census = census2_sdk.open_census([manifest.as_uri()])
     assert census.count_cells("homo_sapiens") == 75
-    assert query(census, {"tissue": "kidney"}).n_obs == 20
+    assert query(census, A.obs["tissue"] == "kidney").n_obs == 20
     assert list(census.releases) == [NAME]
 
     (manifest.parent / row_file(manifest)).unlink()
@@ -523,7 +533,7 @@ def test_a_changed_file_of_the_cell_counts_fails_the_count(
     with pytest.raises(release.ReleaseError, match="SHA-256") as error:
         census.count_cells("homo_sapiens")
     assert str(manifest) in str(error.value)
-    assert query(census, {"tissue": "kidney"}).n_obs == 20
+    assert query(census, A.obs["tissue"] == "kidney").n_obs == 20
 
 
 def test_a_release_of_a_catalog_without_cell_counts_refuses_a_count(
@@ -534,7 +544,7 @@ def test_a_release_of_a_catalog_without_cell_counts_refuses_a_count(
     )
     manifest = built(live) / release.MANIFEST_NAME
     census = census2_sdk.open_census([manifest])
-    assert query(census, {"tissue": "kidney"}).n_obs == 20
+    assert query(census, A.obs["tissue"] == "kidney").n_obs == 20
     with pytest.raises(ValueError, match="no cell counts") as error:
         census.count_cells("homo_sapiens")
     assert str(manifest) in str(error.value)
@@ -966,15 +976,16 @@ def test_each_organism_has_its_organism_store(live: dict[str, Path]) -> None:
 
 def test_a_later_write_does_not_change_the_release(live: dict[str, Path]) -> None:
     manifest = built(live) / release.MANIFEST_NAME
-    before = query(census2_sdk.open_census([manifest]), {"tissue": "lung"})
+    before = query(census2_sdk.open_census([manifest]), A.obs["tissue"] == "lung")
     # The live catalog matches the release until the next write.
-    same(before, query(census2_sdk.open_census([live["catalog"]]), {"tissue": "lung"}))
+    live_census = census2_sdk.open_census([live["catalog"]])
+    same(before, query(live_census, A.obs["tissue"] == "lung"))
 
     adata = make_store("ds-new", 9, REFERENCE_IDS[:4], ["lung"], ["normal"], 41)
     add_store(live, adata, "ds-new")
 
     pinned = census2_sdk.open_census([manifest])
-    after = query(pinned, {"tissue": "lung"})
+    after = query(pinned, A.obs["tissue"] == "lung")
     same(before, after)
     assert after.n_obs == before.n_obs
     assert after.uns["census2"]["stores_in_catalog"] == 3

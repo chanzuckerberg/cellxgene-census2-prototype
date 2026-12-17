@@ -98,6 +98,7 @@ reuse one store.
 
 A store's `obs` holds a fixed set of columns in a fixed order. These are `dataset_id`, the 19 CxG
 columns that Census 1 copies, the `tissue_general` pair, and five statistics of the counts.
+`census2_sdk.store_format.Obs` defines them, with the kind of each column, and
 `census2_sdk.store_format.OBS_COLUMNS` lists them, each with its `ColType`.
 
 - Each column has a fixed type. `is_primary_data` is `bool`, and `observation_joinid` is plain

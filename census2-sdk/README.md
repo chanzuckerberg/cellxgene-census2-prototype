@@ -4,8 +4,8 @@ Query Census 2 stores through a catalog and return one AnnData.
 
 The SDK runs one query end to end over the stores that `census2-dataset-writer` writes. The
 catalog excludes the datasets that cannot match. The SDK opens the remaining stores, reads the
-selected cells, and concatenates them by gene position. The result is one AnnData. The filter
-grammar, the per-chunk index, and private sources are later work.
+selected cells, and concatenates them by gene position. The result is one AnnData. The SDK does
+not yet have the per-chunk index or private sources.
 
 ## Install
 
@@ -116,14 +116,51 @@ inventory.
 
 ```python
 import census2_sdk
+from census2_sdk import A
 
 census = census2_sdk.open_census(sources=["catalog.parquet"])
-adata = census.get_anndata("homo_sapiens", obs_filter={"tissue": "lung"})
+lung = A.obs["tissue"] == "lung"
+adata = census.get_anndata("homo_sapiens", lung & (A.obs["nnz"] >= 500))
 ```
 
-`obs_filter` maps a column to one value or to a list of values. The SDK selects a cell when every
-column holds one of its values. The columns are the 18 indexed columns and `dataset_id`. The
-`disease` columns are multi-valued, and a value matches when it is one of the members.
+`obs_filter` is a selector on the `obs` columns, or None for every cell. `A` is an
+[`anndata.acc`](https://anndata.readthedocs.io/) accessor. It gives a ref for each column, such as
+`A.obs["tissue"]`, and a ref has the predicates of its kind of column. `&`, `|`, and `~` combine
+the predicates. `census2_sdk.store_format.Obs` names the columns and their kinds:
+
+| Kind | Columns | Predicates |
+| --- | --- | --- |
+| category, string | `tissue`, `cell_type`, `donor_id`, ... | `==`, `!=`, `is_in`, `.str.starts_with`, `.str.ends_with`, `.str.contains` |
+| multi-valued | `disease`, `disease_ontology_term_id` | `has_any`, `has_all` |
+| number | `nnz`, `raw_sum`, `n_measured_vars`, ... | `==`, `!=`, `<`, `<=`, `>`, `>=`, `is_between`, `is_in` |
+| bool | `is_primary_data` | the ref itself, as in `A.obs["is_primary_data"] & lung` |
+
+Every kind also takes `is_null` and `is_not_null`. `.str.contains` finds a substring and takes no
+regular expression. A multi-valued column holds its members joined by `" || "`, and `has_any`
+and `has_all` find members:
+
+```python
+flu = A.obs["disease"].has_any(["influenza", "COVID-19"])
+```
+
+The SDK selects a cell where the selector is true. As in SQL, a comparison with a null gives null,
+and a cell whose result is null stays out. Thus `A.obs["tissue"] != "lung"` selects no cell whose
+tissue is null.
+
+The SDK checks the selector before it opens a store. A column outside the store format, a
+predicate that the kind of its column does not take, and a literal of another type, such as a
+string for a number, raise. Combine selectors with `&`, `|`, and `~`, because `and`, `or`, and
+`not` raise `TypeError`. The SDK then plans the read:
+
+- The catalog test evaluates the selector on the value sets of each catalog row. It excludes a
+  dataset where no cell can match, and it proves a dataset whole where every cell matches. It also
+  prunes `|` and `~`. A column without a value set, such as `nnz`, is unknown in this test.
+- From each remaining store, the SDK reads only the selector columns first, a categorical column as
+  its codes. A store with no selected cell stops there. A whole store reads no selector column. A
+  selector column that a store does not hold raises `ValueError`.
+
+The SDK compiles a selector to a [Narwhals](https://narwhals-dev.github.io/narwhals/) expression,
+and Narwhals evaluates it on pyarrow tables (`census2_sdk.selectors`).
 
 The result holds:
 
@@ -134,19 +171,18 @@ The result holds:
 - `var`, the pinned gene reference for the organism (GENCODE v48 for human, 78,894 genes). With
   `var_ids`, `var` holds the selected genes only.
 - `obs`, the columns that all selected stores hold, which include `dataset_id` and
-  `observation_joinid`
+  `observation_joinid`, or the columns that `column_names` names. A categorical column has only the
+  categories that the selected cells use.
 - `obs_names`, `<dataset_id>_<observation_joinid>`. The index has no name, so `write_h5ad` and
   `write_zarr` accept the result.
 - `uns["census2"]`, the sources, the releases among them, the count of catalog rows for the
-  organism, and the count of stores opened
+  organism, the count of stores opened, and the count of them that the catalog proved whole
 
 `var_ids` selects genes by `feature_id`, which is the index of `get_var`:
 
 ```python
 adata = census.get_anndata(
-    "homo_sapiens",
-    obs_filter={"tissue": "lung"},
-    var_ids=["ENSG00000141510", "ENSG00000012048"],
+    "homo_sapiens", lung, var_ids=["ENSG00000141510", "ENSG00000012048"]
 )
 ```
 
@@ -159,6 +195,17 @@ With `var_ids`, the SDK reads the same data from each store as without it. It re
 genes of a store before it concatenates the stores. Thus the memory of the result increases with
 the number of selected genes.
 
+A selector on the `var` columns selects genes through `get_var` (see "Read `var`"):
+
+```python
+genes = census.get_var("homo_sapiens", A.var["feature_name"].is_in(["CD4", "CD8A"]))
+adata = census.get_anndata("homo_sapiens", lung, var_ids=genes.index)
+```
+
+`column_names` names the `obs` columns of the result, as in `get_obs`. From each store, the SDK
+reads only these columns, the selector columns, `dataset_id`, and `observation_joinid`, and also
+`assay_ontology_term_id` for the normalized layer.
+
 When no cell matches, `get_anndata` returns an AnnData with zero rows, as Census 1 does. The result
 has the `obs` columns with their types, the `var` above, each layer of `layers`, and
 `uns["census2"]`. If the catalog excluded every store, the SDK opens no store for cells. The `obs`
@@ -168,33 +215,66 @@ of stores opened is 0.
 The sources must hold a store of the organism. If they hold none, `get_anndata` and `get_obs` raise
 `ValueError`, as `get_var` does. `count_cells` returns 0 for that organism.
 
+### Typed columns (optional)
+
+`census2_sdk.acc` gives a typed ref for each `obs` column of the store format:
+
+```python
+from census2_sdk import acc
+
+lung_t_cells = (acc.obs.tissue == "lung") & acc.obs.cell_type.is_in(["T cell"])
+adata = census.get_anndata("homo_sapiens", lung_t_cells & (acc.obs.nnz >= 500))
+```
+
+A typed ref builds the same selector as the untyped ref of `A`, so the SDK takes it in the same
+way. The types add these checks for a type checker such as mypy:
+
+- An editor can complete the column names, and a type checker reports a column that the store
+  format does not name.
+- Each typed ref has only the predicates of its kind, so `acc.obs.tissue < 5` and
+  `acc.obs.disease.is_in([...])` are type errors.
+- `==` and `!=` with a literal on a multi-valued column raise `TypeError`, and mypy reports them
+  with the error code `deprecated`. Enable that code with `enable_error_code = ["deprecated"]`.
+- A comparison with a literal of another type, such as `acc.obs.tissue == 5`, has the type `bool`
+  for mypy, because mypy then uses `==` of the literal. Thus mypy reports it where a call takes the
+  selector.
+
+`acc.obs["leiden"]` gives the untyped ref `A.obs["leiden"]`. The store format has no schema for
+`var` yet, so `A.var` names the `var` columns. The SDK does not import `census2_sdk.acc`, and the
+core works without it.
+
 ## Read `obs` only
 
 ```python
-obs = census.get_obs("homo_sapiens", {"tissue": "lung"})
-obs = census.get_obs(
-    "homo_sapiens", {"tissue": "lung"}, column_names=["sex", "donor_id"]
-)
+obs = census.get_obs("homo_sapiens", lung)
+obs = census.get_obs("homo_sapiens", lung, column_names=["sex", "donor_id"])
 ```
 
 `get_obs` returns the `obs` of the selected cells as a DataFrame and reads no `X`. The frame equals
-the `obs` of the result of `get_anndata` for the same filter, and the SDK applies the same checks.
-When no cell matches, `get_obs` returns a frame with zero rows and the same columns.
+the `obs` of the result of `get_anndata` for the same selector, and the SDK applies the same
+checks. When no cell matches, `get_obs` returns a frame with zero rows and the same columns.
 
 `column_names` names the columns of the result, in that order. From each store, the SDK then reads
-only these columns, the filter columns, `dataset_id`, and `observation_joinid`. A store without a
+only these columns, the selector columns, `dataset_id`, and `observation_joinid`. A store without a
 named column raises `ValueError`.
 
 ## Read `var`
 
 ```python
 var = census.get_var("homo_sapiens")
+var = census.get_var("homo_sapiens", A.var["feature_name"].is_in(["CD4", "CD8A"]))
 ```
 
 `get_var` returns the `var` of an organism, which is the pinned gene reference as the stores hold
 it. The frame is the `var` of a `get_anndata` result without `var_ids`, and the SDK reads it from
 one store. Every catalog row of the organism must record the gene reference version that the SDK
 pins.
+
+`var_filter` is a selector on the `var` columns, or None for every gene. `A.var.index` is the
+`feature_id`. The store format has no schema for `var` yet, so the kind of each column follows from
+its dtype: a boolean column is a bool column, another numeric column is a number column, and the
+other columns and the index are string columns. A column that `var` does not hold raises
+`ValueError`.
 
 ## Presence matrix
 
@@ -268,16 +348,19 @@ the dataset, and the source.
 ## Count
 
 ```python
-n = census.count_cells("homo_sapiens", {"cell_type": "neutrophil"})
-n = census.count_cells("homo_sapiens", {"tissue": "blood"}, primary_only=True)
+n = census.count_cells("homo_sapiens", A.obs["cell_type"] == "neutrophil")
+n = census.count_cells(
+    "homo_sapiens", (A.obs["tissue"] == "blood") & A.obs["is_primary_data"]
+)
 ```
 
-`count_cells` sums the cell counts in the catalog rows and opens no store. A cell matches by the
-rule of `get_anndata`, and the catalog excludes the same datasets. Thus, without `primary_only`, the
-count equals the `n_obs` of the result of `get_anndata` when there is one. A count joins no
-matrices, so it does not apply the checks before concatenation. The filter takes the counted columns
-and `dataset_id`, and a filter on another indexed column raises `ValueError`. With `primary_only`,
-the count includes only the cells whose `is_primary_data` is true.
+`count_cells` counts the selected cells from the catalog and opens no store. Each catalog row holds
+the cell counts of its store, one for each combination of the counted columns and
+`is_primary_data`. The SDK evaluates the selector on these combinations and sums the counts that it
+selects. A cell matches by the rule of `get_anndata`, so the count equals the `n_obs` of the result
+of `get_anndata`. A count joins no matrices, so it does not apply the checks before concatenation.
+The selector takes the columns of `catalog.COUNTED`, `dataset_id`, and `is_primary_data`, and a
+selector on another column raises `ValueError`.
 
 On the 1,258 stores, the call counts 374,463 human neutrophils, and Census 1 gives the same count.
 On a laptop, `open_census` and the first count take about 40 ms together, and a later count takes

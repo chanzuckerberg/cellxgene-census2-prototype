@@ -4,8 +4,12 @@ A store is an AnnData-Zarr group. This module names what Census 2 adds to that
 format, so that the writer and the SDK use one definition:
 
 - `DATASET_ID_COLUMN`, the `obs` column that names each cell's dataset.
-- `OBS_COLUMNS`, the columns of a store's `obs`, in order, each with its
-  `ColType`, and `DERIVED_OBS_COLUMNS`, the ones that the writer computes.
+- `Obs`, the one definition of the columns of a store's `obs`: a generic class
+  with one annotation for each column, in store order. The annotation names the
+  kind of the column. `KINDS` gives the kind of each column, `OBS_COLUMNS` gives
+  its `ColType`, and `MULTIVALUED` names the columns whose cells join several
+  members with `MULTIVALUE_SEP`. `DERIVED_OBS_COLUMNS` names the columns that the
+  writer computes.
 - `MEASURED_COLUMN`, the `var` column of the dataset's assayed genes.
 - The summary record in the root group's attributes, under
   `attrs[SUMMARY_NAMESPACE][SUMMARY_KEY]`: `SummaryRecord`, `SUMMARY_VERSION`,
@@ -17,7 +21,9 @@ The module imports only the standard library. The census dataset writer imports
 it and re-exports these names, so the writer depends on the SDK.
 """
 
+import inspect
 from enum import Enum
+from types import MappingProxyType
 from typing import TypedDict, cast
 
 # Where the summary record is: a key of the root group's attributes, and a key
@@ -119,40 +125,80 @@ class ColType(Enum):
     FLOAT64 = "float64"
 
 
-# The columns of a store's `obs`, in Census 1's order: `dataset_id`, the columns
-# that Census 1 copies from every CxG h5ad, the `tissue_general` pair, and five
-# statistics of the counts. A store holds no other `obs` column yet. Census 1 also
-# writes `soma_joinid`, a corpus-wide number that a store for one dataset cannot
-# assign. No value is null.
-OBS_COLUMNS: tuple[tuple[str, ColType], ...] = (
-    (DATASET_ID_COLUMN, ColType.CATEGORY),
-    ("assay", ColType.CATEGORY),
-    ("assay_ontology_term_id", ColType.CATEGORY),
-    ("cell_type", ColType.CATEGORY),
-    ("cell_type_ontology_term_id", ColType.CATEGORY),
-    ("development_stage", ColType.CATEGORY),
-    ("development_stage_ontology_term_id", ColType.CATEGORY),
-    ("disease", ColType.CATEGORY),
-    ("disease_ontology_term_id", ColType.CATEGORY),
-    ("donor_id", ColType.CATEGORY),
-    ("is_primary_data", ColType.BOOL),
-    ("observation_joinid", ColType.STRING),
-    ("self_reported_ethnicity", ColType.CATEGORY),
-    ("self_reported_ethnicity_ontology_term_id", ColType.CATEGORY),
-    ("sex", ColType.CATEGORY),
-    ("sex_ontology_term_id", ColType.CATEGORY),
-    ("suspension_type", ColType.CATEGORY),
-    ("tissue", ColType.CATEGORY),
-    ("tissue_ontology_term_id", ColType.CATEGORY),
-    ("tissue_type", ColType.CATEGORY),
-    ("tissue_general", ColType.CATEGORY),
-    ("tissue_general_ontology_term_id", ColType.CATEGORY),
-    ("raw_sum", ColType.FLOAT64),
-    ("nnz", ColType.INT64),
-    ("raw_mean_nnz", ColType.FLOAT64),
-    ("raw_variance_nnz", ColType.FLOAT64),
-    ("n_measured_vars", ColType.INT64),
+class Obs[Category, MultiValue, String, Bool, Int64, Float64]:
+    """The columns of a store's `obs`, in store order, each annotated with its kind.
+
+    The order is Census 1's: `dataset_id`, the columns that Census 1 copies from
+    every CxG h5ad, the `tissue_general` pair, and five statistics of the counts. A
+    store holds no other `obs` column yet. Census 1 also writes `soma_joinid`, a
+    corpus-wide number that a store for one dataset cannot assign. No value is null.
+
+    Each annotation is a type parameter that names the kind of the column:
+
+    - `Category`: labels, such as `tissue`. The store holds a categorical column.
+    - `MultiValue`: labels that join several members with `MULTIVALUE_SEP`, such as
+      `disease`. The store holds a categorical column of the joined values.
+    - `String`: distinct strings, such as `observation_joinid`.
+    - `Bool`, `Int64`, and `Float64`: NumPy values of that type.
+
+    A layer that needs an object for each column binds the type parameters to its
+    own classes. A type checker then gives each attribute the class of its kind.
+    The class defines no operator, and the names below follow from its annotations.
+    """
+
+    dataset_id: Category
+    assay: Category
+    assay_ontology_term_id: Category
+    cell_type: Category
+    cell_type_ontology_term_id: Category
+    development_stage: Category
+    development_stage_ontology_term_id: Category
+    disease: MultiValue
+    disease_ontology_term_id: MultiValue
+    donor_id: Category
+    is_primary_data: Bool
+    observation_joinid: String
+    self_reported_ethnicity: Category
+    self_reported_ethnicity_ontology_term_id: Category
+    sex: Category
+    sex_ontology_term_id: Category
+    suspension_type: Category
+    tissue: Category
+    tissue_ontology_term_id: Category
+    tissue_type: Category
+    tissue_general: Category
+    tissue_general_ontology_term_id: Category
+    raw_sum: Float64
+    nnz: Int64
+    raw_mean_nnz: Float64
+    raw_variance_nnz: Float64
+    n_measured_vars: Int64
+
+
+# The kind of each `obs` column, by name, in store order: the name of its type
+# parameter in `Obs`. The annotations are objects, because this module does not
+# use `from __future__ import annotations`.
+KINDS = MappingProxyType(
+    {name: kind.__name__ for name, kind in inspect.get_annotations(Obs).items()}
 )
+# The store type of each kind. A multi-valued column is a categorical of the
+# joined values.
+_COL_TYPES = {
+    "Category": ColType.CATEGORY,
+    "MultiValue": ColType.CATEGORY,
+    "String": ColType.STRING,
+    "Bool": ColType.BOOL,
+    "Int64": ColType.INT64,
+    "Float64": ColType.FLOAT64,
+}
+# The columns of a store's `obs`, in store order, each with its `ColType`.
+OBS_COLUMNS: tuple[tuple[str, ColType], ...] = tuple(
+    (name, _COL_TYPES[kind]) for name, kind in KINDS.items()
+)
+# Schema 2.4.0 made the `disease` columns multi-valued: a cell holds members joined
+# by `MULTIVALUE_SEP`.
+MULTIVALUED = frozenset(name for name, kind in KINDS.items() if kind == "MultiValue")
+MULTIVALUE_SEP = " || "
 
 # The writer computes these columns. Each other column copies the source.
 DERIVED_OBS_COLUMNS = frozenset(

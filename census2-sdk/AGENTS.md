@@ -10,13 +10,15 @@ This file records the sharp edges of the code, and the scaffolding that the writ
 
 - The catalog holds the distinct values of each indexed column as a list of strings. The bitmaps of
   design 2.2 replace the lists when the catalog size matters.
-- The catalog holds no numeric ranges and the filter accepts no numeric column. The stores hold no
-  `raw_sum`, `nnz`, or the other three columns of design 2.1.
+- The catalog holds no numeric ranges. The catalog test treats a numeric column, such as `nnz`, as
+  unknown, so a selector on it keeps each dataset that its other columns do not exclude.
 
 ## The store format and the writer
 
 `census2_sdk.store_format` defines the store format: the `obs` columns, the `measured` column, the
 summary record, and the name of the per-gene nnz file. The module imports only the standard library.
+The generic class `Obs` is the one definition of the `obs` columns. Each annotation names the kind
+of its column, and `OBS_COLUMNS`, `KINDS`, and `MULTIVALUED` follow from the annotations.
 `census2-dataset-writer` depends on the SDK and imports this module. The SDK package does not import
 the writer, so an SDK install takes neither the writer nor its additional requirements, such as
 dask and the pinned `cellxgene-ontology-guide`.
@@ -152,14 +154,92 @@ does not remap genes.
 ## Sharp edges: anndata and zarr
 
 `anndata.io.sparse_dataset` over a CSR group reads the full `indptr`. It then reads only the `data`
-and `indices` of the selected rows, so a query does not load the whole `X`. `obs` and `var` are read
-whole. `read_lazy` is not used because it does not round-trip in
-anndata 0.13 (see the writer's `AGENTS.md`).
+and `indices` of the selected rows, so a query does not load the whole `X`. `var` is read whole, and
+`obs` is read by column (see "The obs read"). `read_lazy` is not used because it does not
+round-trip in anndata 0.13 (see the writer's `AGENTS.md`).
 
 zarr has no S3 client. A remote URI goes through `zarr.storage.ObjectStore` over `obstore`, as in
 the writer. `obstore` reads credentials from the environment and not from an AWS profile, so export
 them first with `aws configure export-credentials --format env`. Set `AWS_REGION` when the bucket
 region is not the default.
+
+## The selectors
+
+The query API has layers, and each layer depends only on the layers before it:
+
+1. **The schema.** `store_format.Obs` names each `obs` column and its kind. `OBS_COLUMNS` and
+   `MULTIVALUED` follow from it.
+2. **The core.** `census2_sdk.selectors` holds the refs, the nodes, `analyze`, `compile`, and
+   `evaluate`. It imports nothing from `census2_sdk`. The caller gives it the kind of each column
+   and the separator of the multi-valued columns: `census2_sdk.OBS_KINDS` gives the kinds of `obs`
+   from the schema, and `get_var` gives the kinds of `var` from the dtypes of `var`. Every
+   capability of the SDK works with the untyped refs of `A`, and the tests of the SDK use them.
+3. **The typed layer.** `census2_sdk.acc` gives typed refs of `obs`. Each typed ref class
+   subclasses the private ref base of `selectors.py`, and not the untyped `Ref`, so it has only
+   the predicates of its kind. Each typed method builds the node of the untyped method. The
+   core and `census2_sdk/__init__.py` do not import this module.
+
+The core owns the syntax and the analysis of a selector, and Narwhals owns the semantics and the
+evaluation. The core uses only the public API of Narwhals, with one Narwhals call for each
+operator. `analyze` and `compile` cover each node with an exhaustive `match` and `assert_never`, so
+mypy finds a node that a function does not handle. There is no fallback for an unknown node.
+`tests/test_core.py` checks the seams: no module of the SDK imports `narwhals._` or reads an
+attribute `nw._*`, and `selectors.py` imports nothing from `census2_sdk`. `tests/test_acc.py`
+checks that `import census2_sdk` does not load `census2_sdk.acc`.
+
+mypy checks the typed layer through `# type: ignore[...]` lines in `tests/test_acc.py`. Strict
+mode reports an ignore that is not used, so each line must give its error. mypy recognizes
+`@deprecated` only with a string literal as the message. A comparison of a typed ref with a
+literal of another type, such as `acc.obs.tissue == 5`, is not an error of `==`: mypy uses `==`
+of the literal, and the result is a `bool`.
+
+`==` on a ref gives a `Compare` node, also when Python wants a bool, as in a dict lookup.
+`Compare.__bool__` then gives anndata's ref equality when the other side is a ref, and raises
+`TypeError` for a literal. A subclass of the ref base that defines `__eq__` must also set
+`__hash__`, because Python removes the inherited `__hash__` from such a class.
+
+## The catalog test
+
+`census2_sdk.value_sets` tests an obs selector against the catalog with the selector itself. For
+each catalog row of the organism, it makes a table of every combination of the row's value sets, for
+the columns of the selector. Narwhals evaluates the catalog compile of the selector on all the tables
+at once. A column without a value set, such as a numeric column, is a null of its type in the store
+format. A row where every combination is false is excluded. A row where every combination is true
+and no column is unknown is whole: the SDK reads no selector column of its store. This one test
+prunes `&`, `|`, and `~`.
+
+Each compiled operation gives null for a null input, so the test is sound. The catalog compile makes
+each `is_null` and `is_not_null` an unknown value, because the value sets hold no null. When the
+evaluation raises, every row of the organism stays and none is whole. A row whose table would pass
+`MAX_COMBINATIONS` rows makes its largest sets unknown until the table fits, so the row stays sound
+and is not whole.
+
+A whole store keeps its null cells, because the proof relies on the store format's rule that an
+indexed column holds no null. A store that the writer did not write can break that rule.
+
+## The obs read
+
+`census2_sdk.obs_read` reads `obs` columns with zarr directly, by anndata's on-disk format, and not
+with `read_elem`. A store read has two rounds:
+
+1. The SDK reads the columns of the obs selector and evaluates it (`census2_sdk.selectors`). A
+   categorical column gives only its codes when the store has as many categories as the catalog row
+   lists: the store format gives a categorical column its observed values, sorted, as its
+   categories, so the row's sorted list is the categories. `dataset_id` is not in the catalog's
+   value sets, so it reads its own categories. A store that the catalog test proved whole reads
+   no column in this round, and keeps every cell.
+2. For the kept cells only, the SDK reads the other columns of the result, `dataset_id` for its
+   check, and the cell key. A categorical column of the result holds only the categories that the
+   kept cells use.
+
+A store that keeps no cell stops after round 1. It reads no other column, no `var`, and no data of
+`X`, and the checks of its `dataset_id` and its cell key do not run, because it adds no cell to the
+result. Its part of the result has zero rows. `obs_read.empty_column` gives each of its columns
+from the metadata of the column, in the dtype that a read gives, so the result still has the
+columns that all opened stores hold. `anndata.concat` gives the object dtype to the categories of a
+column without a category, so the SDK then sets string categories, as a read gives. The number of
+cells of a store comes from the metadata of the `obs` index. A selector column that a store does
+not hold raises `ValueError`.
 
 ## Sharp edges: types
 
