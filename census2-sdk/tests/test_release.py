@@ -561,6 +561,37 @@ def test_an_empty_result_of_a_release_has_the_obs_columns_of_the_release(
     assert len(current.get_obs("homo_sapiens", nothing).columns) > len(columns)
 
 
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda table: table.rename(columns={"type": "other"}), "one type column"),
+        (lambda table: table.assign(extra="x"), "one type column"),
+        (lambda table: table.assign(type="complex128"), "complex128"),
+    ],
+    ids=["no type column", "a second column", "a type outside the store format"],
+)
+def test_a_release_with_a_wrong_obs_schema_fails_an_empty_result(
+    live: dict[str, Path], change: Any, message: str
+) -> None:
+    """The manifest lists the right digest for every file, and the schema table is wrong."""
+    directory = built(live)
+    name = release.store_name("homo_sapiens")
+    store = organism_store(directory, "homo_sapiens")
+    store.uns[release.CELL_OBS_SCHEMA] = change(store.uns[release.CELL_OBS_SCHEMA])
+    shutil.rmtree(directory / name)
+    files = build_release._write_store(directory, name, store)
+    manifest = directory / release.MANIFEST_NAME
+    pinned = json.loads(manifest.read_text()) | {"files": files}
+    manifest.write_text(json.dumps(pinned))
+    census = census2_sdk.open_census([manifest])
+    nothing = {"tissue": "no such tissue"}
+    for call in (census.get_obs, census.get_anndata):
+        with pytest.raises(release.ReleaseError, match=message) as error:
+            call("homo_sapiens", nothing)
+        assert str(manifest) in str(error.value)
+        assert name in str(error.value)
+
+
 # --- the release builder -------------------------------------------------------
 
 
