@@ -236,10 +236,10 @@ gives the minimum of 0.1 ms.
 
 | Module | #70 | This branch | #48 |
 |---|---:|---:|---:|
-| Plan or selector module: `filter_expr.py`, `selectors.py`, #48's `query.py` | 78 (155) | 424 (722) | 430 (672) |
+| Plan or selector module: `filter_expr.py`, `selectors.py`, #48's `query.py` | 78 (155) | 431 (736) | 430 (672) |
 | `obs_read.py` | 166 (264) | 188 (296) | 186 (288) |
 | `value_sets.py` | 106 (173) | 101 (170) | 101 (155) |
-| Typed layer: `typed_columns.py`, `acc.py` | 132 (256) | 136 (250) | |
+| Typed layer: `typed_columns.py`, `acc.py` | 132 (256) | 119 (228) | |
 
 `selectors.py` holds the nodes, the refs, the kind checks, and the compile. Narwhals gave #70 the
 nodes and the operators for free, so most of the difference is the cost of owning the tree. Over
