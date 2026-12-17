@@ -17,6 +17,8 @@ This file records the sharp edges of the code, and the scaffolding that the writ
 
 `census2_sdk.store_format` defines the store format: the `obs` columns, the `measured` column, the
 summary record, and the name of the per-gene nnz file. The module imports only the standard library.
+The generic class `Obs` is the one definition of the `obs` columns. Each annotation names the kind
+of its column, and `OBS_COLUMNS`, `KINDS`, and `MULTIVALUED` follow from the annotations.
 `census2-dataset-writer` depends on the SDK and imports this module. The SDK package does not import
 the writer, so an SDK install takes neither the writer nor its additional requirements, such as
 dask and the pinned `cellxgene-ontology-guide`.

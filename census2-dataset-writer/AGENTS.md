@@ -77,7 +77,7 @@ corpus can be presented as the answer for them.
 ## The store format module
 
 `census2_sdk.store_format` names what a store holds beyond AnnData-Zarr: the `obs` schema
-(`OBS_COLUMNS`, with the `dataset_id` column), the summary record and its check, and the name of the
+(`Obs`, and the `OBS_COLUMNS` that follow from it, with the `dataset_id` column), the summary record and its check, and the name of the
 per-gene nnz file next to a store (`gene_nnz_name`). The module is part of the SDK, and the writer
 depends on the SDK for it. The writer re-exports these names, so a caller writes
 `census2_dataset_writer.SummaryRecord`. An import of the writer thus runs the `__init__.py` of the
