@@ -11,9 +11,9 @@ gene position (design 4.1 to 4.4).
     lung = A.obs["tissue"] == "lung"
     adata = census.get_anndata("homo_sapiens", lung & (A.obs["nnz"] >= 500))
 
-A source is a catalog or the manifest of a release. A manifest pins a snapshot of the
-catalog, and the SDK queries that snapshot as it queries a catalog. Thus a release and
-a catalog compose in one call. `census2_sdk.release` defines the manifest.
+A source is a catalog or the manifest of a release. A release carries its own catalog,
+and the SDK queries it the same way it queries a catalog. So a release and a catalog
+compose in one call. `census2_sdk.release` describes a release.
 
 The selector
 ------------
@@ -99,10 +99,10 @@ Each store's `obs` holds `dataset_id`, which the writer adds. The SDK refuses a
 store whose `dataset_id` differs from the dataset of its catalog row.
 """
 
+import functools
 import hashlib
-import io
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, cast
@@ -160,27 +160,32 @@ class Census:
         self._counts: pd.DataFrame | None = None
         # The name of each release among the sources, and the SHA-256 of its manifest.
         self.releases: dict[str, str] = {}
-        # One read per catalog, so that the rows and the counts come from one version.
-        self._contents: list[io.BytesIO] = []
+        # The read of the cell count entries of each source, for `count_cells`.
+        self._count_reads: list[Callable[[], pd.DataFrame]] = []
+        frames = []
         for source in self.sources:
             content = _catalog.read(source)
-            # A Parquet file starts with this magic number. Other content must be
-            # a release manifest, and the catalog is then the snapshot that it pins.
-            if not content.getvalue().startswith(b"PAR1"):
+            count_read: Callable[[], pd.DataFrame]
+            # A Parquet file starts with this magic number. Other content is expected to
+            # be a release manifest, and the catalog then comes from the release.
+            if content.getvalue().startswith(b"PAR1"):
+                # The SDK reads a catalog once, so the datasets and the counts come from
+                # one version. For a release, the manifest fixes every file that the SDK
+                # reads.
+                frame = _catalog.load(content)
+                count_read = functools.partial(_catalog.load_counts, content)
+            else:
                 raw = content.getvalue()
-                manifest, content = _release.open_manifest(source, raw)
+                manifest, frame, count_read = _release.open_manifest(source, raw)
                 name = manifest["release"]
                 if name in self.releases:
                     raise SourceConflict(
                         f"the release {name!r} occurs in more than one source"
                     )
                 self.releases[name] = hashlib.sha256(raw).hexdigest()
-            self._contents.append(content)
-        frames = []
-        for source, content in zip(self.sources, self._contents, strict=True):
-            frame = _catalog.load(content)
             frame["source"] = source
             frames.append(frame)
+            self._count_reads.append(count_read)
         self.catalog = pd.concat(frames, ignore_index=True)
         dupes = self.catalog[self.catalog.duplicated("dataset_id", keep=False)]
         if len(dupes):
@@ -492,12 +497,14 @@ class Census:
         return rows[keep].assign(whole=whole[keep])
 
     def _cell_counts(self) -> pd.DataFrame:
-        """The cell count entries of all sources, from the catalog content."""
+        """The cell count entries of all sources."""
         if self._counts is None:
             frames = []
-            for source, content in zip(self.sources, self._contents, strict=True):
+            for source, read in zip(self.sources, self._count_reads, strict=True):
                 try:
-                    frames.append(_catalog.load_counts(content))
+                    frames.append(read())
+                except _release.ReleaseError:
+                    raise  # the message names the source
                 except ValueError as e:
                     raise ValueError(f"{source}: {e}") from e
             self._counts = pd.concat(frames, ignore_index=True)
@@ -507,10 +514,10 @@ class Census:
 def open_census(sources: Sequence[PathLike]) -> Census:
     """Open catalogs and release manifests.
 
-    Each source is a catalog or the manifest of a release (design 4.1). For a
-    manifest, the SDK reads the catalog snapshot of the release and checks it against
-    the manifest. A release that fails this check raises `release.ReleaseError`. A
-    source that does not exist raises `FileNotFoundError`. `open_census` opens no
+    Each source is a catalog or the manifest of a release (design 4.1). For a manifest,
+    the SDK reads the catalog of the release from the organism stores and checks it
+    against the manifest. A release that fails the check raises `release.ReleaseError`.
+    A source that does not exist raises `FileNotFoundError`. `open_census` opens no
     store, so a store that does not exist fails the query that reads it.
     """
     return Census(sources)
