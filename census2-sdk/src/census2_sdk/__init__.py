@@ -86,7 +86,14 @@ from anndata.io import read_elem, sparse_dataset
 from census2_sdk import catalog as _catalog
 from census2_sdk import normalize as _normalize
 from census2_sdk import release as _release
-from census2_sdk.catalog import CanonicalFilter, Filter, members, open_store, unrecorded
+from census2_sdk.catalog import (
+    CanonicalFilter,
+    Filter,
+    StorageOptions,
+    members,
+    open_store,
+    unrecorded,
+)
 from census2_sdk.gene_reference import ORGANISMS
 from census2_sdk.store_format import MEASURED_COLUMN, OBS_COLUMNS, ColType
 
@@ -110,20 +117,28 @@ class Census:
     `count_cells` runs one query over them.
     """
 
-    def __init__(self, sources: Sequence[PathLike]) -> None:
+    def __init__(
+        self,
+        sources: Sequence[PathLike],
+        *,
+        storage_options: StorageOptions | None = None,
+    ) -> None:
         self.sources = [str(s) for s in sources]
+        self._storage_options = _catalog.check_storage_options(storage_options)
         self._counts: pd.DataFrame | None = None
         # The name of each release among the sources, and the SHA-256 of its manifest.
         self.releases: dict[str, str] = {}
         # One read per catalog, so that the rows and the counts come from one version.
         self._contents: list[io.BytesIO] = []
         for source in self.sources:
-            content = _catalog.read(source)
+            content = _catalog.read(source, self._storage_options)
             # A Parquet file starts with this magic number. Other content must be
             # a release manifest, and the catalog is then the snapshot that it pins.
             if not content.getvalue().startswith(b"PAR1"):
                 raw = content.getvalue()
-                manifest, content = _release.open_manifest(source, raw)
+                manifest, content = _release.open_manifest(
+                    source, raw, self._storage_options
+                )
                 name = manifest["release"]
                 if name in self.releases:
                     raise SourceConflict(
@@ -200,7 +215,7 @@ class Census:
 
         records = cast("list[dict[str, Any]]", rows.to_dict("records"))
         uris = list(rows["store_uri"].astype(str))
-        bucket_clients = _catalog.clients(uris)
+        bucket_clients = _catalog.clients(uris, self._storage_options)
         # Each part carries only the var index. The stores record one reference
         # version and one index, so the first store supplies the var columns. If
         # the catalog excluded every store, `get_var` supplies them.
@@ -299,7 +314,9 @@ class Census:
         _check_composition(rows, ORGANISMS[organism]["version"])
 
         records = cast("list[dict[str, Any]]", rows.to_dict("records"))
-        bucket_clients = _catalog.clients(rows["store_uri"].astype(str))
+        bucket_clients = _catalog.clients(
+            rows["store_uri"].astype(str), self._storage_options
+        )
 
         def read(row: dict[str, Any]) -> anndata.AnnData:
             group = _open_row_store(row, bucket_clients)
@@ -336,7 +353,8 @@ class Census:
             raise ValueError(f"the sources hold no store of {organism}")
         _check_reference(rows, ORGANISMS[organism]["version"])
         row = cast("dict[str, Any]", rows.iloc[0].to_dict())
-        return _read_var(row, _catalog.clients([str(row["store_uri"])]))
+        uris = [str(row["store_uri"])]
+        return _read_var(row, _catalog.clients(uris, self._storage_options))
 
     def get_presence_matrix(
         self, organism: str, *, max_workers: int = 1
@@ -361,7 +379,7 @@ class Census:
         genes = self.get_var(organism).index
         rows = _catalog.exclude(self.catalog, organism, None)
         uris = list(rows["store_uri"].astype(str))
-        bucket_clients = _catalog.clients(uris)
+        bucket_clients = _catalog.clients(uris, self._storage_options)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             measured = list(
                 pool.map(
@@ -426,7 +444,9 @@ class Census:
         return self._counts
 
 
-def open_census(sources: Sequence[PathLike]) -> Census:
+def open_census(
+    sources: Sequence[PathLike], *, storage_options: StorageOptions | None = None
+) -> Census:
     """Open catalogs and release manifests.
 
     Each source is a catalog or the manifest of a release (design 4.1). For a
@@ -434,8 +454,22 @@ def open_census(sources: Sequence[PathLike]) -> Census:
     the manifest. A release that fails this check raises `release.ReleaseError`. A
     source that does not exist raises `FileNotFoundError`. `open_census` opens no
     store, so a store that does not exist fails the query that reads it.
+
+    `storage_options` gives the access options of each bucket. The key is the URL of
+    the bucket, and the value holds keyword arguments of `obstore.store.from_url`:
+
+        open_census(
+            ["s3://public/catalog.parquet", "s3://private/catalog.parquet"],
+            storage_options={
+                "s3://public": {"skip_signature": True, "region": "us-west-2"},
+                "s3://private": {"credential_provider": provider},
+            },
+        )
+
+    The options apply to the sources and to the stores that their catalogs name. A
+    bucket without options reads its credentials and its region from the environment.
     """
-    return Census(sources)
+    return Census(sources, storage_options=storage_options)
 
 
 def _check_composition(rows: pd.DataFrame, pinned: str) -> None:

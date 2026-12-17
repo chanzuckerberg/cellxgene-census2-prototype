@@ -308,7 +308,7 @@ def test_stores_in_one_bucket_share_one_client(
     # the obstore client of each bucket.
     made: list[str] = []
 
-    def client(url: str) -> zarr.storage.LocalStore:
+    def client(url: str, storage_options: Any = None) -> zarr.storage.LocalStore:
         made.append(url)
         return zarr.storage.LocalStore(corpus["root"], read_only=True)
 

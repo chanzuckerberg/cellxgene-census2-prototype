@@ -110,9 +110,15 @@ whole. `read_lazy` is not used because it does not round-trip in
 anndata 0.13 (see the writer's `AGENTS.md`).
 
 zarr has no S3 client. A remote URI goes through `zarr.storage.ObjectStore` over `obstore`, as in
-the writer. `obstore` reads credentials from the environment and not from an AWS profile, so export
-them first with `aws configure export-credentials --format env`. Set `AWS_REGION` when the bucket
-region is not the default.
+the writer. `catalog.remote_store` makes every `obstore` client of the SDK and of the catalog builder,
+and it applies the `storage_options` of the bucket. A bucket without options reads its credentials
+from the environment and not from an AWS profile. The release builder takes no storage options, so
+export the credentials first with `aws configure export-credentials --format env`. Set `AWS_REGION`
+when the bucket region is not the default.
+
+The options belong to a bucket and not to a query, because one query can read a public and a private
+bucket. `obstore` signs each request when it finds credentials, and it fails when it finds none. A
+public bucket thus needs `skip_signature`.
 
 ## Sharp edges: types
 

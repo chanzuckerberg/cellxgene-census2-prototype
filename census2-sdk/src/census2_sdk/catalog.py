@@ -117,20 +117,64 @@ def split_remote(uri: str) -> tuple[str, str] | None:
     return f"{parts.scheme}://{parts.netloc}", "/".join(names)
 
 
-def client(url: str) -> Store:
-    """A read-only obstore client for `url`, as a zarr store."""
+# The obstore options of each bucket. The key is the URL of the bucket, such as
+# "s3://bucket", and the value holds keyword arguments of `obstore.store.from_url`.
+# The options belong to a bucket, so one query can read a public bucket without a
+# signature and a private bucket with credentials.
+StorageOptions = Mapping[str, Mapping[str, Any]]
+
+
+def bucket_url(uri: str) -> str:
+    """The scheme and the host part of a remote URI, the key of `StorageOptions`."""
+    parts = urllib.parse.urlsplit(uri)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def check_storage_options(storage_options: StorageOptions | None) -> StorageOptions:
+    """Return `storage_options`, or no options for None. Each key must be a bucket URL.
+
+    A key with a path or a final slash matches no bucket, so it raises ValueError. A
+    bucket URL that matches no source and no store has no effect.
+    """
+    options = storage_options or {}
+    for key in options:
+        if not is_remote(key) or key != bucket_url(key):
+            raise ValueError(
+                f"storage_options key {key!r} is not a bucket URL such as 's3://bucket'"
+            )
+    return options
+
+
+def remote_store(
+    url: str, storage_options: StorageOptions | None = None
+) -> "obstore.store.ObjectStore":
+    """The obstore client for `url`, with the options of its bucket.
+
+    Every remote read of the SDK and of the catalog builder makes its client here. A
+    bucket without options reads its credentials and its region from the environment.
+    """
     _require_obstore()
-    return zarr.storage.ObjectStore(obstore.store.from_url(url), read_only=True)
+    options = (storage_options or {}).get(bucket_url(url), {})
+    return obstore.store.from_url(url, **options)
 
 
-def clients(uris: Iterable[str]) -> dict[str, Store]:
+def client(url: str, storage_options: StorageOptions | None = None) -> Store:
+    """A read-only obstore client for `url`, as a zarr store."""
+    return zarr.storage.ObjectStore(remote_store(url, storage_options), read_only=True)
+
+
+def clients(
+    uris: Iterable[str], storage_options: StorageOptions | None = None
+) -> dict[str, Store]:
     """One obstore client for each bucket of the remote `uris`, for `open_store`.
 
     The stores in one bucket use the connections of one client. Each query makes its
-    own clients, so a query reads the credentials from the environment again.
+    own clients, so a query reads the credentials from the environment again. A
+    remote URI that `split_remote` does not split has a client of its own, and its
+    key is the URI.
     """
-    buckets = {split[0] for uri in uris if (split := split_remote(uri))}
-    return {bucket: client(bucket) for bucket in buckets}
+    urls = {(split_remote(uri) or (uri, ""))[0] for uri in uris if is_remote(uri)}
+    return {url: client(url, storage_options) for url in urls}
 
 
 def open_store(
@@ -139,7 +183,8 @@ def open_store(
     """Open a store for reading. A remote URI goes through obstore.
 
     The store opens at its path in the client of its bucket from `bucket_clients`. A
-    remote URI whose bucket is not in `bucket_clients` gets a client of its own.
+    remote URI whose bucket is not in `bucket_clients` gets a client of its own,
+    without storage options.
 
     The open names Zarr v3, the format of each dataset store. zarr then reads
     `zarr.json` only. With no format named, zarr also asks for the three metadata
@@ -175,14 +220,14 @@ def canonicalize(obs_filter: Filter | None) -> CanonicalFilter:
 Source = str | os.PathLike[str] | io.BytesIO
 
 
-def read(uri: str | os.PathLike[str]) -> io.BytesIO:
+def read(
+    uri: str | os.PathLike[str], storage_options: StorageOptions | None = None
+) -> io.BytesIO:
     """The content of a catalog. `load` and `load_counts` of it see one version."""
     if is_remote(uri):
-        _require_obstore()
         base, _, name = str(uri).rpartition("/")
-        return io.BytesIO(
-            bytes(obstore.get(obstore.store.from_url(base), name).bytes())
-        )
+        store = remote_store(base, storage_options)
+        return io.BytesIO(bytes(obstore.get(store, name).bytes()))
     return io.BytesIO(pathlib.Path(uri).read_bytes())
 
 
