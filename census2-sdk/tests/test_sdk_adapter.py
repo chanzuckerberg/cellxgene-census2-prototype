@@ -391,15 +391,9 @@ def _another_type(census: census2_sdk.Census, sdk: Arrays) -> Arrays:
     return {**sdk, "obs.is_primary_data": np.array([], dtype=np.int64)}
 
 
-@pytest.mark.parametrize(
-    ("obs_filter", "row_owner"),
-    [
-        # The catalog excludes every store.
-        ("tissue == 'brain'", "harness triage"),
-        # The stores open, and no cell matches.
-        ("tissue_general == 'lung'", "writer harmonization"),
-    ],
-)
+# With `opened`, the catalog lacks the `tissue` column. It then keeps each store, the
+# stores open, and no cell matches. Without it, the catalog excludes every store.
+@pytest.mark.parametrize("opened", [False, True])
 @pytest.mark.parametrize(
     ("census1_form", "status", "kinds"),
     [
@@ -412,8 +406,7 @@ def _another_type(census: census2_sdk.Census, sdk: Arrays) -> Arrays:
 def test_run_one_compares_an_empty_sdk_result(
     tmp_path: pathlib.Path,
     stores: pathlib.Path,
-    obs_filter: str,
-    row_owner: str,
+    opened: bool,
     census1_form: Callable[[census2_sdk.Census, Arrays], Arrays],
     status: str,
     kinds: list[str],
@@ -423,8 +416,14 @@ def test_run_one_compares_an_empty_sdk_result(
     Census 1 cells fail the query. Two empty results are vacuous only when their
     columns and types agree.
     """
-    census = census2_sdk.open_census([stores / "catalog.parquet"])
-    query = replace(QUERY, obs_filter=obs_filter)
+    source = stores / "catalog.parquet"
+    if opened:
+        frame = census2_sdk.catalog.load(source).drop(columns=["tissue"])
+        source = tmp_path / "no-tissue.parquet"
+        frame.to_parquet(source)
+    census = census2_sdk.open_census([source])
+    row_owner = "harness triage"
+    query = replace(QUERY, obs_filter="tissue == 'brain'")
     sdk, _ = answer(query, census, list(STORES), PINS)
     assert len(sdk["obs.dataset_id.offsets"]) == 1
     census1 = census1_form(census, sdk)
