@@ -198,6 +198,8 @@ _LISTED = None
 
 def listed_of(uri: str) -> dict:
     global _LISTED
+    if READ != "codes":  # a plain read takes the categories from the store
+        return {}
     if _LISTED is None:
         with open(os.environ["LISTED"]) as f:
             _LISTED = json.load(f)
@@ -335,6 +337,15 @@ VARIANTS = {
 }
 
 
+# The column selections that each kind of variant reads.
+COLS_OF = {
+    "threads": ("all",),
+    "gather": ("all",),
+    "cols": ("all", "nostrings"),
+    "sdk": ("sdk0", "sdk1", "sdk2"),
+}
+
+
 def cpu_s() -> float:
     r = resource.getrusage(resource.RUSAGE_SELF)
     return r.ru_utime + r.ru_stime
@@ -360,6 +371,9 @@ def main() -> None:
     LATENCY_S = args.latency / 1000
     if args.open and not args.variant.startswith(("sync-threads", "async-gather")):
         raise SystemExit(f"{args.variant} opens the stores before the timed part")
+    kind = args.variant.split("-")[1]  # threads | gather | cols | sdk
+    if COLS not in COLS_OF[kind]:
+        raise SystemExit(f"{args.variant} takes COLS of {COLS_OF[kind]}, not {COLS}")
 
     paths = [ln.strip() for ln in args.stores.read_text().splitlines() if ln.strip()][
         : args.n
@@ -367,6 +381,8 @@ def main() -> None:
     if not paths or (args.n is not None and len(paths) != args.n):
         raise SystemExit(f"{args.stores} gives {len(paths)} stores")
     sync(asyncio.sleep(0))  # start zarr's loop thread outside the timed region
+    if kind == "sdk":
+        listed_of(paths[0])  # load the category file one time, outside the timed region
     if args.open:
         groups = None
     else:  # outside the timed part; threads only to shorten the S3 runs
