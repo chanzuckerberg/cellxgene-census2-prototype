@@ -17,7 +17,8 @@ import os
 import pathlib
 import re
 import urllib.parse
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Final, cast
 
 import numpy as np
@@ -72,7 +73,8 @@ COUNTED = tuple(
 MULTIVALUED = frozenset({"disease", "disease_ontology_term_id"})
 MULTIVALUE_SEP = " || "
 
-# The Zarr format of each dataset store. The census dataset writer writes Zarr v3.
+# The Zarr format of each dataset store and of each organism store of a release. The
+# census dataset writer and the release builder write Zarr v3.
 ZARR_FORMAT: Final = 3
 
 REMOTE_SCHEMES = ("s3://", "gs://", "az://", "abfs://", "http://", "https://")
@@ -184,6 +186,31 @@ def read(uri: str | os.PathLike[str]) -> io.BytesIO:
             bytes(obstore.get(obstore.store.from_url(base), name).bytes())
         )
     return io.BytesIO(pathlib.Path(uri).read_bytes())
+
+
+# The largest number of files of one directory that the SDK reads at the same time.
+READ_WORKERS = 16
+
+
+def read_files(directory: str, names: Sequence[str]) -> dict[str, bytes]:
+    """The content of the files `names` of `directory`, read at the same time.
+
+    One obstore client reads a remote directory, so the reads use its connections.
+    A file that does not exist raises FileNotFoundError.
+    """
+    if is_remote(directory):
+        _require_obstore()
+        remote = obstore.store.from_url(directory)
+
+        def get(name: str) -> bytes:
+            return bytes(obstore.get(remote, name).bytes())
+    else:
+
+        def get(name: str) -> bytes:
+            return (pathlib.Path(directory) / name).read_bytes()
+
+    with ThreadPoolExecutor(max_workers=READ_WORKERS) as pool:
+        return dict(zip(names, pool.map(get, names), strict=True))
 
 
 def _parquet(source: Source) -> tuple[io.BytesIO, list[str]]:
