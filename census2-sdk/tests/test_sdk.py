@@ -1466,3 +1466,21 @@ def test_the_writer_requires_the_sdk_and_not_the_reverse() -> None:
     writer = importlib.metadata.requires("census2-dataset-writer") or []
     assert not any(r.startswith("census2-dataset-writer") for r in sdk)
     assert any(r.startswith("census2-sdk") for r in writer)
+
+
+@pytest.mark.parametrize(
+    ("n_spans", "values", "threads"),
+    [
+        (2, 100, 4),  # two reads for each span
+        (230, 79_000, 64),  # many small runs
+        (63, 1_000_000, 16),  # runs of about 8 MiB
+        (35, 14_700_000, 16),  # runs of about 112 MiB
+        (100, 400_000, 25),  # between the two limits
+    ],
+)
+def test_run_threads_follow_the_run_size(
+    n_spans: int, values: int, threads: int
+) -> None:
+    """The reads in flight rise above RUN_THREADS only for small runs."""
+    spans = [slice(i * values, (i + 1) * values) for i in range(n_spans)]
+    assert census2_sdk._run_threads(spans) == threads
