@@ -167,6 +167,23 @@ def _mix(v: np.ndarray) -> np.ndarray:
     return v ^ (v >> np.uint64(31))
 
 
+def store_slices(indptr, step, limit):
+    """The row ranges of the store that the check reads, one at a time.
+
+    `indptr` is `X/indptr` of the store. A range holds at most `step` rows. It
+    also holds at most `limit` stored values, or one row. The writer sorts the
+    cells, so the cells with many stored values can be adjacent in the store.
+    The second bound keeps one read of the store to the stored values of the
+    largest read of the source.
+    """
+    start, n_rows = 0, len(indptr) - 1
+    while start < n_rows:
+        end = int(np.searchsorted(indptr, indptr[start] + limit, side="right")) - 1
+        end = min(max(end, start + 1), start + step, n_rows)
+        yield start, end
+        start = end
+
+
 def row_digests(x: sp.csr_matrix, positions: np.ndarray) -> np.ndarray:
     """One uint64 for each row, from its nonzero values and their gene positions.
 
@@ -390,9 +407,12 @@ def check(
                 expected = []
                 want_digests = []
                 source_nnz = np.zeros(len(columns), dtype=np.int64)
+                largest = 0
                 for i in range(0, n_rows, step):
                     rows = slice(i, min(i + step, n_rows))
-                    want = sp.csr_matrix(source_x[rows])[keep[rows]][:, columns]
+                    block = sp.csr_matrix(source_x[rows])
+                    largest = max(largest, int(block.indptr[-1]))
+                    want = block[keep[rows]][:, columns]
                     expected.append(row_stats(want))
                     want_digests.append(row_digests(want, positions))
                     source_nnz += gene_counts(want)
@@ -400,8 +420,9 @@ def check(
                 nnz = 0
                 got_digests = []
                 every_gene = np.arange(len(var))
-                for i in range(0, n_kept, step):
-                    got = sp.csr_matrix(store_x[i : i + step])
+                indptr = np.asarray(zroot["X"]["indptr"])
+                for lo, hi in store_slices(indptr, step, largest):
+                    got = sp.csr_matrix(store_x[lo:hi])
                     nnz += got.count_nonzero()
                     got_digests.append(row_digests(got, every_gene))
                 result["X.nnz"] = int(nnz)
