@@ -56,7 +56,8 @@ file from a Census 2 catalog, which has the `store_uri` and the `dataset_id` of 
 ```
 
 The command also writes `listed.json`, which only the `sdk` set uses. It holds the category list of
-each `obs` column that the catalog records for a dataset.
+each `obs` column that the catalog records for a dataset. `run.py` reads the file from the
+directory of the store list.
 
 ## Commands
 

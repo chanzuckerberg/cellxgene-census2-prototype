@@ -10,7 +10,7 @@ Sets:
   all        every `obs` column and the index: thread pool, async with a limit and a shared client, async as is
   cols       one task per column, with and without the string columns, client per store and shared
   nostrings  without the string columns: thread pool at 32/64/128 threads, async at limits 32 to 256
-  sdk        plain or codes-only read, thread pool or async, joinid none / anndata / pyarrow; needs listed.json
+  sdk        plain or codes-only read, thread pool or async, joinid none / anndata / pyarrow; needs listed.json next to STORES_FILE
 """
 
 import json
@@ -75,7 +75,6 @@ for read in ("plain", "codes"):
             "COLS": f"sdk{j}",
             "READ": read,
             "SHARED_CLIENT": "1",
-            "LISTED": str(HERE / "listed.json"),
         }
         sdk[f"threads-{read}-j{j}"] = ("sync-sdk", e)
         sdk[f"async-{read}-j{j}"] = ("async-sdk-32", e | {"REQ_LIMIT": "64"})
@@ -118,6 +117,8 @@ reps, check, tag, stores = (
 )
 arms = SETS[tag]
 base = {k: v for k, v in os.environ.items() if k not in ARM_KEYS}
+# make_listed.py writes the category file next to the store list.
+base["LISTED"] = str(Path(stores).with_name("listed.json"))
 OUT.mkdir(exist_ok=True)
 for rep in range(reps):
     for arm in random.Random(rep).sample(sorted(arms), len(arms)):
@@ -143,7 +144,6 @@ for rep in range(reps):
                     text=True,
                     env=base | extra | ({"CHECK": "1"} if check else {}),
                     timeout=900,
-                    cwd=HERE,
                 )
             except (
                 subprocess.TimeoutExpired
