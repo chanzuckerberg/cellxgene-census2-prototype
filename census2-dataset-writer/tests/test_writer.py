@@ -21,6 +21,7 @@ from typing import Any, cast
 
 import anndata
 import census2_dataset_writer
+import dask.array as da
 import h5py
 import numpy as np
 import pandas as pd
@@ -28,6 +29,7 @@ import pytest
 import scipy.sparse as sp
 import zarr
 from anndata.io import read_elem
+from dask.delayed import delayed
 
 TAXON = "NCBITaxon:9606"
 # The writer adds dataset_id (first) and the other derived columns, and copies COPIED.
@@ -1378,6 +1380,56 @@ def test_an_output_block_is_bounded_in_values_and_in_rows() -> None:
     assert edges(values, 4, 6).tolist() == [0, 6, 12, 18, 22, 25]
     # Every value of this source is an explicit zero, so the rows alone bound a block.
     assert edges(np.zeros(25, dtype=np.int64), 4, 10).tolist() == [0, 10, 20, 25]
+
+
+def test_a_block_of_the_sorted_write_holds_the_values_of_one_source_block(
+    tmp_path: Path,
+) -> None:
+    """Explicit zeros do not count in `nnz`, and the sort still bounds a block."""
+    n_genes = 50
+    source_blocks = []
+    for _ in range(6):
+        # Two rows hold 40 explicit zeros each, and eight rows hold one count each.
+        data = np.r_[np.zeros(80), np.ones(8)].astype(np.float32)
+        indices = np.r_[np.tile(np.arange(40), 2), np.arange(8)]
+        indptr = np.r_[0, 40, 80, 80 + np.arange(1, 9)]
+        source_blocks.append(
+            sp.csr_matrix((data, indices, indptr), shape=(10, n_genes))
+        )
+    lazy: Any = da
+    x = lazy.concatenate(
+        [
+            lazy.from_delayed(
+                delayed(lambda block=block: block)(),
+                shape=block.shape,
+                dtype=block.dtype,
+                meta=sp.csr_matrix((0, 0), dtype=block.dtype),
+            )
+            for block in source_blocks
+        ],
+        axis=0,
+    )
+    whole = sp.vstack(source_blocks).tocsr()
+    stored = np.diff(whole.indptr)
+    obs = pd.DataFrame(
+        {"nnz": np.where(stored == 40, 0, 1)}, index=[f"j{i}" for i in range(60)]
+    )
+    adata = anndata.AnnData(X=x, obs=obs)
+    # The rows of explicit zeros come first, so they meet in the first blocks.
+    order = np.argsort(stored != 40, kind="stable")
+
+    result = census2_dataset_writer._sort_cells(adata, order, tmp_path)
+
+    out: Any = result.X
+    blocks = [sp.csr_matrix(out.blocks[i].compute()) for i in range(out.numblocks[0])]
+    # A source block stores 88 values. Twelve rows of zeros store 480 together.
+    assert max(int(block.indptr[-1]) for block in blocks) <= 88
+    got = sp.vstack(blocks).tocsr()
+    expected = whole[order]
+    np.testing.assert_array_equal(got.indptr, expected.indptr)
+    np.testing.assert_array_equal(got.indices, expected.indices)
+    np.testing.assert_array_equal(got.data, expected.data)
+    assert list(result.obs_names) == [f"j{i}" for i in order]
 
 
 def test_a_null_sorts_after_every_value() -> None:

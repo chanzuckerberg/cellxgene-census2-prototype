@@ -154,14 +154,18 @@ files of the output block that receives the row. The second pass is the
 write. anndata asks for one output block at a time, and the block comes from
 its files.
 
-An output block ends at one of two limits. The first limit is the mean number
-of nonzero values in a source block. The second limit is the largest row
-count of a source block. Thus the memory use of the sort also follows the
-block size. The
-files hold 8 bytes for each stored value of a float32 `X`, and 16 bytes for
-each cell. `write` puts them in a temporary directory under `scratch` and
-deletes them when it returns. A dataset whose cells are already in order
-needs no files.
+The first pass sizes the output blocks from the `nnz` column of `obs`. That
+column does not count the explicit zeros that a source stores, so the size is
+an estimate. The files record the number of stored values of each row. After
+the first pass, the sort divides an output block that holds more stored values
+than the largest source block. Each block of the write thus holds at most the
+stored values of one source block. As a result, the memory use of the sort
+also follows the block size.
+
+The files hold 8 bytes for each stored value of a float32 `X`, and 16 bytes
+for each cell. `write` puts them in a temporary directory under `scratch` and
+deletes them when it returns. A dataset whose cells are already in order needs
+no files.
 
 `add_obs_stats` maps over the blocks and computes one row of statistics for
 each cell, so `build` reads `X` once and the write reads it again. The
@@ -1042,8 +1046,10 @@ def _block_edges(
 
     `values` is the number of nonzero values of each row, in store order. A
     block ends at the row that brings it to the mean number of nonzero values
-    of `n_blocks` equal blocks. A block also ends at `max_rows` rows, because a
-    source can store explicit zeros, and `values` does not count them.
+    of `n_blocks` equal blocks. A block also ends at `max_rows` rows. This
+    limit keeps the row count of a block small when its rows hold few nonzero
+    values. `values` does not count the explicit zeros that a source stores, and
+    `_block_parts` corrects the blocks for them after the first pass.
     """
     total = np.cumsum(values)
     per_block = max(1, int(total[-1]) // max(n_blocks, 1))
@@ -1062,8 +1068,10 @@ def _spill_rows(
     edges: npt.NDArray[np.intp],
     index_dtype: type[np.signedinteger[Any]],
     scratch: Path,
-) -> None:
+) -> int:
     """Append each row of `x` to the files of its output block, as the first pass.
+
+    Return the largest number of stored values of one source block.
 
     `position` is the store position of each row of `x`. Output block `j`
     holds the store positions from `edges[j]` to `edges[j + 1]`, and it has
@@ -1073,10 +1081,12 @@ def _spill_rows(
     of the source blocks, and `_sorted_block` puts them in store order.
     """
     row = 0
+    largest = 0
     for i in range(x.numblocks[0]):
         block = sp.csr_matrix(x.blocks[i].compute())
         if not block.shape[0]:
             continue
+        largest = max(largest, int(block.indptr[-1]))
         target = position[row : row + block.shape[0]]
         row += block.shape[0]
         # Group the rows of this block by the output block that receives them.
@@ -1096,30 +1106,90 @@ def _spill_rows(
                 block.data[lo:hi].tofile(fh)
             with stem.with_suffix(".indices").open("ab") as fh:
                 block.indices[lo:hi].astype(index_dtype).tofile(fh)
+    return largest
+
+
+def _block_rows(stem: Path, j: int, first: int, n_rows: int) -> npt.NDArray[np.int64]:
+    """The content of the rows file of output block `j`, in file order.
+
+    Each row of the result holds the store position of one cell and the number
+    of its stored values.
+
+    `first` is the store position of the first row of the block. Raises
+    `ValueError` when the file does not hold exactly the `n_rows` rows of the
+    block.
+    """
+    rows = np.fromfile(stem.with_suffix(".rows"), dtype=np.int64).reshape(-1, 2)
+    if not np.array_equal(np.sort(rows[:, 0]), first + np.arange(n_rows)):
+        raise ValueError(f"{stem}.rows does not hold the rows of output block {j}")
+    return rows
+
+
+def _block_parts(
+    scratch: Path, j: int, first: int, n_rows: int, limit: int
+) -> list[tuple[int, int]]:
+    """The parts of output block `j`, each as a range of store positions.
+
+    A part holds at most `limit` stored values, or one row. The first pass
+    sizes an output block without the explicit zeros of its rows. A block can
+    thus hold more stored values than a source block. `limit` is the largest
+    number of stored values of one source block, and one row holds at most
+    that number.
+    """
+    rows = _block_rows(scratch / str(j), j, first, n_rows)
+    counts = np.empty(n_rows, dtype=np.int64)
+    counts[rows[:, 0] - first] = rows[:, 1]
+    total = np.cumsum(counts)
+    parts = []
+    start = 0
+    while start < n_rows:
+        before = int(total[start - 1]) if start else 0
+        end = int(np.searchsorted(total, before + limit, side="right"))
+        end = max(end, start + 1)
+        parts.append((first + start, first + end))
+        start = end
+    return parts
 
 
 def _sorted_block(
     scratch: Path,
     j: int,
     first: int,
-    shape: tuple[int, int],
+    n_rows: int,
+    lo: int,
+    hi: int,
+    n_genes: int,
     dtype: np.dtype[Any],
     index_dtype: type[np.signedinteger[Any]],
 ) -> sp.csr_matrix:
-    """Read output block `j` from its files, in store order, as the second pass.
+    """Read one part of output block `j` from its files, in store order, as the
+    second pass.
 
-    `first` is the store position of the first row of the block. Raises
-    `ValueError` when the files do not hold exactly the rows of the block.
+    The block holds `n_rows` rows from the store position `first`, and the part
+    is the store positions from `lo` to `hi`. The function reads the values and
+    the gene positions of the part only. It also reads the rows file of the
+    whole block, which holds 16 bytes for each cell. Raises `ValueError` when
+    the files do not hold exactly the rows of the block.
     """
     stem = scratch / str(j)
-    rows = np.fromfile(stem.with_suffix(".rows"), dtype=np.int64).reshape(-1, 2)
-    by_position = np.argsort(rows[:, 0], kind="stable")
-    if not np.array_equal(rows[by_position, 0], first + np.arange(shape[0])):
-        raise ValueError(f"{stem}.rows does not hold the rows of output block {j}")
-    data = np.fromfile(stem.with_suffix(".data"), dtype=dtype)
-    indices = np.fromfile(stem.with_suffix(".indices"), dtype=index_dtype)
-    indptr = np.r_[0, np.cumsum(rows[:, 1])]
-    return sp.csr_matrix((data, indices, indptr), shape=shape)[by_position]
+    rows = _block_rows(stem, j, first, n_rows)
+    starts = np.cumsum(rows[:, 1]) - rows[:, 1]
+    take = np.argsort(rows[:, 0], kind="stable")[lo - first : hi - first]
+    indptr = np.r_[0, np.cumsum(rows[take, 1])]
+    data = np.empty(int(indptr[-1]), dtype=dtype)
+    indices = np.empty(int(indptr[-1]), dtype=index_dtype)
+    if len(data):
+        # A map reads the rows of the part and leaves the other rows on disk.
+        file_data = np.memmap(stem.with_suffix(".data"), dtype=dtype, mode="r")
+        file_indices = np.memmap(
+            stem.with_suffix(".indices"), dtype=index_dtype, mode="r"
+        )
+        for k, source in enumerate(starts[take]):
+            out = slice(int(indptr[k]), int(indptr[k + 1]))
+            row = slice(int(source), int(source) + out.stop - out.start)
+            data[out] = file_data[row]
+            indices[out] = file_indices[row]
+    return sp.csr_matrix((data, indices, indptr), shape=(hi - lo, n_genes))
 
 
 def _sort_cells(
@@ -1147,20 +1217,25 @@ def _sort_cells(
     edges = _block_edges(values, x.numblocks[0], max(x.chunks[0]))
     n_genes = int(x.shape[1])
     index_dtype = np.int32 if n_genes <= np.iinfo(np.int32).max else np.int64
-    _spill_rows(x, position, edges, index_dtype, scratch)
+    largest = _spill_rows(x, position, edges, index_dtype, scratch)
+    parts = [
+        (j, int(first), int(last - first), lo, hi)
+        for j, (first, last) in enumerate(itertools.pairwise(edges))
+        for lo, hi in _block_parts(scratch, j, int(first), int(last - first), largest)
+    ]
     # dask does not type `from_delayed` and `concatenate`, so the calls go
     # through Any.
     lazy: Any = da
     blocks = [
         lazy.from_delayed(
             delayed(_sorted_block)(
-                scratch, j, int(lo), (int(hi - lo), n_genes), x.dtype, index_dtype
+                scratch, j, first, n_rows, lo, hi, n_genes, x.dtype, index_dtype
             ),
-            shape=(int(hi - lo), n_genes),
+            shape=(hi - lo, n_genes),
             dtype=x.dtype,
             meta=sp.csr_matrix((0, 0), dtype=x.dtype),
         )
-        for j, (lo, hi) in enumerate(itertools.pairwise(edges))
+        for j, first, n_rows, lo, hi in parts
     ]
     # Sort every slot except `X` in memory, then attach the sorted `X`.
     rest = adata.copy()
