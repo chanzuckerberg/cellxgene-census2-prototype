@@ -247,6 +247,9 @@ each one against the manifest. These are the root `zarr.json` of each organism s
 per array of `obs`, the value sets, and the labels. It reads the cell count file on the first call
 to `count_cells`. `X` and `var` stay unread.
 
+`census2_sdk.verified_store` makes these reads. Its docstring compares the verified read with a
+direct read of the store through anndata, and it states what the read expects of a store.
+
 The manifest is UTF-8 JSON with five fields, and `census2_sdk.release` defines them:
 
 | Field | Content |

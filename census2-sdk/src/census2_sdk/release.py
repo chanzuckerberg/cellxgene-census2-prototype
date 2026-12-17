@@ -38,11 +38,11 @@ table with one row per `obs` column, in column order. The index is the column na
 the dataset measured the gene. `var` is indexed by `feature_id` and holds the columns
 `GENE_TOTALS`, which are totals over the datasets of the organism.
 
-Each array in `obs`, `obsm`, and `uns` is a single chunk, so it is a single file. zarr
-writes that file only when the chunk contains something other than the fill value. The
+Each array in `obs`, `obsm`, and `uns` is a single chunk, so it is a single file. The
 store has consolidated metadata, which means the root `zarr.json` describes every array.
 So the SDK reads the root `zarr.json` plus one file per array it needs, all at the same
-time.
+time. `census2_sdk.verified_store` makes these reads, and its docstring gives the
+mechanism and what it expects of a store.
 
 `open_manifest` reads `obs` and the value sets, and it returns a `Release`. The SDK
 reads each other part through the `Release`, when a call needs it: the cell counts,
@@ -58,7 +58,6 @@ which is the `dataset_version_id`. A content digest and a `writer_version` can j
 manifest when the stores or the catalog start to record them.
 """
 
-import hashlib
 import json
 import pathlib
 import re
@@ -68,11 +67,9 @@ from typing import Any, NamedTuple, TypedDict, TypeVar, cast
 import numpy as np
 import pandas as pd
 import zarr
-import zarr.buffer.cpu
-import zarr.storage
 from anndata.io import read_elem
 
-from census2_sdk import catalog
+from census2_sdk import catalog, verified_store
 from census2_sdk.store_format import ColType
 
 # The format of the manifest. Raise it when a field changes meaning or goes away.
@@ -225,64 +222,18 @@ def _strings(values: list[Any]) -> list[str | None]:
     return [None if value is None else str(value) for value in values]
 
 
-def _part_files(manifest: Manifest, organism: str, parts: Sequence[str]) -> list[str]:
-    """The files that hold the arrays under `parts` in the `organism` store.
-
-    The manifest lists every file of the store. The root `zarr.json` already describes
-    each array, so this function returns the chunk files and leaves the other
-    `zarr.json` files out.
-    """
-    prefixes = tuple(f"{store_name(organism)}/{part}/" for part in parts)
-    return [
-        name
-        for name in manifest["files"]
-        if name.startswith(prefixes) and not name.endswith("/zarr.json")
-    ]
-
-
 def _verified(
     source: str, directory: str, manifest: Manifest, names: Sequence[str]
 ) -> dict[str, bytes]:
-    """Read the files `names` of the release and verify each one.
-
-    A file passes when its SHA-256 equals the digest that the manifest lists for it.
-    """
+    """Read the files `names` of the release and verify each one against the manifest."""
     try:
-        contents = catalog.read_files(directory, names)
+        return verified_store.read_verified(directory, manifest["files"], names)
     except FileNotFoundError as e:
         raise ReleaseError(
             f"{source}: the release lacks a file that the manifest pins: {e}"
         ) from e
-    for name, content in contents.items():
-        digest = hashlib.sha256(content).hexdigest()
-        pinned = manifest["files"][name]
-        if digest != pinned:
-            raise ReleaseError(
-                f"{source}: {name} has the SHA-256 {digest}, "
-                f"and the manifest pins {pinned}"
-            )
-    return contents
-
-
-def _group(organism: str, root: bytes, files: Mapping[str, bytes]) -> zarr.Group:
-    """The `organism` store as a zarr group that reads the verified content from memory.
-
-    `root` is the content of the store's root `zarr.json`. `files` holds the content of
-    the other files that a read needs, keyed by their paths in the release. The store is
-    expected to have consolidated metadata, and zarr raises ValueError when it is
-    absent.
-    """
-    prefix = f"{store_name(organism)}/"
-    buffers: dict[str, zarr.buffer.cpu.Buffer] = {
-        name.removeprefix(prefix): zarr.buffer.cpu.Buffer.from_bytes(content)
-        for name, content in files.items()
-        if name.startswith(prefix)
-    }
-    buffers["zarr.json"] = zarr.buffer.cpu.Buffer.from_bytes(root)
-    store = zarr.storage.MemoryStore(cast("Any", buffers), read_only=True)
-    return zarr.open_group(
-        store, mode="r", use_consolidated=True, zarr_format=catalog.ZARR_FORMAT
-    )
+    except verified_store.ChangedFile as e:
+        raise ReleaseError(f"{source}: {e}") from e
 
 
 def _rows(group: zarr.Group) -> tuple[pd.DataFrame, list[str]]:
@@ -409,13 +360,19 @@ def _read_counts(
     """The cell count entries of the release, from the store of each organism."""
     part = (f"uns/{CELL_COUNTS}",)
     names = [
-        name for organism in kept for name in _part_files(manifest, organism, part)
+        name
+        for organism in kept
+        for name in verified_store.part_files(
+            manifest["files"], store_name(organism), part
+        )
     ]
     contents = _verified(source, directory, manifest, names)
     frames = []
     for organism, store in kept.items():
         try:
-            group = _group(organism, store.root, contents)
+            group = verified_store.open_group(
+                store_name(organism), store.root, contents
+            )
             frames.append(_counts(group, store.labels, store.version_ids))
         except ReleaseError as e:
             raise ReleaseError(f"{source}: {store_name(organism)}: {e}") from e
@@ -490,10 +447,16 @@ class Release:
         self, organism: str, parts: Sequence[str], read: Callable[[zarr.Group], _T]
     ) -> _T:
         """Apply `read` to the `organism` store, with the verified files of `parts`."""
-        names = _part_files(self._manifest, organism, parts)
+        names = verified_store.part_files(
+            self._manifest["files"], store_name(organism), parts
+        )
         contents = _verified(self._source, self._directory, self._manifest, names)
         try:
-            return read(_group(organism, self._kept[organism].root, contents))
+            return read(
+                verified_store.open_group(
+                    store_name(organism), self._kept[organism].root, contents
+                )
+            )
         except (KeyError, ValueError, TypeError, OSError) as e:
             # zarr and anndata raise these errors for content that is not a store.
             raise ReleaseError(
@@ -571,14 +534,19 @@ def open_manifest(source: str, raw: bytes) -> tuple[Manifest, pd.DataFrame, Rele
     directory = _directory(source)
     names = list(roots.values())
     for organism in versions:
-        names += _part_files(manifest, organism, _ROW_PARTS)
+        names += verified_store.part_files(
+            manifest["files"], store_name(organism), _ROW_PARTS
+        )
     contents = _verified(source, directory, manifest, names)
 
     frames = []
     kept: dict[str, _Kept] = {}
     for organism, root in roots.items():
         try:
-            rows, labels = _rows(_group(organism, contents[root], contents))
+            group = verified_store.open_group(
+                store_name(organism), contents[root], contents
+            )
+            rows, labels = _rows(group)
             version_ids = rows["dataset_version_id"].astype(str).to_numpy()
             if set(rows["organism"].astype(str)) != {organism}:
                 raise ValueError(f"a row records another organism than {organism}")
