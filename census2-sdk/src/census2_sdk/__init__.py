@@ -469,10 +469,10 @@ class Census:
             zip(scoped["dataset_version_id"], scoped["dataset_id"], strict=True)
         )
         names = sorted(plan.analysis.columns - {"dataset_id"})
-        entries = pa.Table.from_pandas(rows[names], preserve_index=False)
-        entries = entries.append_column(
-            "dataset_id",
-            pa.array(rows["dataset_version_id"].map(dataset_ids), type=pa.string()),
+        # The table has one row for each entry, also when it has no other column.
+        entries = pa.Table.from_pandas(
+            rows[names].assign(dataset_id=rows["dataset_version_id"].map(dataset_ids)),
+            preserve_index=False,
         )
         values, _ = _selectors.evaluate(entries, plan.expr, plan.analysis)
         return int(n_cells[values].sum())

@@ -132,6 +132,8 @@ The core owns the syntax and the analysis of a selector, and Narwhals owns the s
 evaluation. The core uses only the public API of Narwhals, with one Narwhals call for each
 operator. `analyze` and `compile` cover each node with an exhaustive `match` and `assert_never`, so
 mypy finds a node that a function does not handle. There is no fallback for an unknown node.
+`tests/test_core.py` checks the seams: no module of the SDK imports `narwhals._` or reads an
+attribute `nw._*`, and `selectors.py` imports nothing from `census2_sdk`.
 
 `==` on a ref gives a `Compare` node, also when Python wants a bool, as in a dict lookup.
 `Compare.__bool__` then gives anndata's ref equality when the other side is a ref, and raises

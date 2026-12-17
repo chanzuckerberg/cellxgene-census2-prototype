@@ -11,6 +11,8 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa  # type: ignore[import-untyped]  # pyarrow has no types
 import pytest
+from anndata import acc as anndata_acc
+from anndata.acc import AdRef
 
 from census2_sdk.selectors import (
     INDEX,
@@ -264,3 +266,62 @@ def test_the_pattern_finds_a_member() -> None:
     assert rows(disease.has_any(["a.b"])) == [4]  # the dot is a literal dot
     pattern = r"(?:^|\|\|)\s*(?:a\|b)\s*(?:\|\||$)"
     assert members_pattern(["a|b"], " || ") == pattern
+
+
+# --- the truth of == on refs ------------------------------------------------------------
+
+
+def test_refs_work_as_dict_keys_and_in_sets() -> None:
+    """A fresh ref of the same column finds the key: `__bool__` gives ref equality."""
+    table = {A.obs["tissue"]: 1, A.var["feature_name"]: 2, A.obs.index: 3}
+    assert table[A.obs["tissue"]] == 1
+    assert table[A.var["feature_name"]] == 2
+    assert table[A.obs.index] == 3
+    assert A.obs["tissue"] in [A.obs["sex"], A.obs["tissue"]]
+    assert A.obs["tissue"] not in [A.obs["sex"], A.var["tissue"]]
+    assert len({A.obs["tissue"], A.obs["tissue"], A.obs["sex"]}) == 2
+    assert A.obs["tissue"] in {A.obs["tissue"]}
+
+
+def test_our_refs_equal_the_refs_of_anndata() -> None:
+    """A ref ignores its `ref_class`: it equals the `anndata.acc.A` ref of its column."""
+    plain = anndata_acc.A.obs["tissue"]
+    assert type(plain) is not type(A.obs["tissue"])
+    assert bool(A.obs["tissue"] == plain)
+    assert bool(plain == A.obs["tissue"])  # the subclass reflects the comparison
+    assert hash(A.obs["tissue"]) == hash(plain)
+    assert {plain: 1}[A.obs["tissue"]] == 1
+    ours: dict[AdRef[Any, Any], int] = {A.obs["tissue"]: 1}
+    assert ours[plain] == 1
+    assert not bool(A.obs["tissue"] != plain)
+    assert bool(A.obs["tissue"] != anndata_acc.A.obs["sex"])
+
+
+def test_a_string_that_names_a_ref_compares_as_that_ref() -> None:
+    """As in anndata, `"obs.tissue"` names a ref, so the truth is ref equality."""
+    assert bool(A.obs["tissue"] == "obs.tissue")
+    assert not bool(A.obs["tissue"] == "obs.sex")
+    assert bool(A.obs["tissue"] != "obs.sex")
+    # In a selector, the node holds the string as a literal value.
+    assert kept(tissue == "obs.tissue") == []
+    assert kept(tissue != "obs.tissue") == [0, 1, 3, 4]
+
+
+@pytest.mark.parametrize(
+    "misuse",
+    [
+        lambda: (tissue == "lung") and (nnz > 3),
+        lambda: (tissue == "lung") or (nnz > 3),
+        lambda: not (tissue == "lung"),  # noqa: SIM201  # the misuse under test
+        lambda: bool(nnz > 3),
+        lambda: bool(tissue.is_in(["lung"])),
+        lambda: 1 if disease.has_any(["flu"]) else 0,
+        lambda: [c for c in [tissue == "lung"] if c],
+    ],
+    ids=["and", "or", "not", "bool", "is_in", "if", "filter"],
+)
+def test_the_truth_of_a_comparison_with_a_literal_raises(
+    misuse: Any,  # a function without arguments
+) -> None:
+    with pytest.raises(TypeError, match="a selector has no truth value"):
+        misuse()
