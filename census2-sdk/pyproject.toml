@@ -25,6 +25,10 @@ dependencies = [
     "pandas>=2.3",
     # The catalog is Parquet. pandas reads and writes it through pyarrow.
     "pyarrow>=15",
+    # A selector compiles to a Narwhals expression, which the SDK evaluates on
+    # pyarrow tables. The SDK uses the public API of Narwhals only. Narwhals has
+    # no dependencies and ships its types.
+    "narwhals>=2.30",
 ]
 
 [project.optional-dependencies]
