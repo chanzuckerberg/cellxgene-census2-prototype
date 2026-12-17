@@ -293,7 +293,10 @@ def _row_columns(query: BoundQuery, pins: dict[str, Any]) -> set[str]:
     """The obs columns that the filter names. `answer` accepted it, so this cannot raise."""
     if not query.obs_filter:
         return set()
-    return set(sdk_adapter.translate(query.obs_filter, pins))
+    selector = sdk_adapter.translate(query.obs_filter, pins)
+    return set(
+        census2_sdk.selectors.analyze(selector, "obs", census2_sdk.OBS_KINDS).columns
+    )
 
 
 def _finding_record(

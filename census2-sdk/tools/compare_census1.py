@@ -34,6 +34,7 @@ import scipy.sparse as sp
 import tiledbsoma
 
 import census2_sdk
+from census2_sdk import A
 
 CENSUS_VERSION = "2025-11-08"
 
@@ -77,9 +78,10 @@ def main() -> int:
 
     started = time.time()
     census = census2_sdk.open_census([args.catalog])
-    ours = census.get_anndata(
-        "homo_sapiens", {"dataset_id": args.dataset_id, **obs_filter}
-    )
+    selector = A.obs["dataset_id"] == args.dataset_id
+    for column, value in obs_filter.items():
+        selector = selector & (A.obs[column] == value)
+    ours = census.get_anndata("homo_sapiens", selector)
     sdk_seconds = round(time.time() - started, 1)
     if not ours.n_obs:
         raise SystemExit(f"the SDK selects no cell of {args.dataset_id}")

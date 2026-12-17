@@ -10,6 +10,7 @@ import build_catalog
 import census2_dataset_writer
 import numpy as np
 import pandas as pd
+import pyarrow as pa  # type: ignore[import-untyped]  # pyarrow has no types
 import pytest
 from harness.canonical import (
     Arrays,
@@ -34,7 +35,7 @@ from scipy import sparse
 from test_sdk import REFERENCE_IDS, STORES, make_store, reference_var, write_one
 
 import census2_sdk
-from census2_sdk import SourceConflict
+from census2_sdk import A, SourceConflict
 
 PINS = {
     "disease_ontology_term_id": "MONDO:0005109",
@@ -42,21 +43,41 @@ PINS = {
 }
 
 
+# Four cells, with the columns that the clauses of the tests name.
+CELLS = {
+    "cell_type_ontology_term_id": ["CL:0000897", "CL:0000236"] * 2,
+    "tissue": ["brain", "lung", "blood and lymph", "lung"],
+    "tissue_general": ["brain", "lung", "blood", "lung"],
+    "sex": ["female", "female", "male", "male"],
+    "disease_ontology_term_id": [
+        "MONDO:0005109 || MONDO:0005445",
+        "MONDO:0005109",
+        "MONDO:0005445",
+        "MONDO:00051090",
+    ],
+}
+
+
+def selects(value_filter: str) -> list[int]:
+    """The cells of `CELLS` that the translation of `value_filter` keeps."""
+    plan = census2_sdk._plan(translate(value_filter, PINS))
+    assert plan is not None
+    values, _ = census2_sdk.selectors.evaluate(
+        pa.table(CELLS), plan.expr, plan.analysis
+    )
+    return [int(i) for i in np.flatnonzero(values)]
+
+
 def test_translate_takes_equality_membership_and_conjunction() -> None:
-    assert translate("cell_type_ontology_term_id == 'CL:0000897'", PINS) == {
-        "cell_type_ontology_term_id": ["CL:0000897"]
-    }
-    assert translate(
-        "tissue_general in ['brain', 'lung'] and sex == 'female'", PINS
-    ) == {"tissue_general": ["brain", "lung"], "sex": ["female"]}
-    both = "sex in ['female', 'male'] and sex == 'female'"
-    assert translate(both, PINS) == {"sex": ["female"]}
-    assert translate("sex == 'female' and sex == 'male'", PINS) == {"sex": []}
+    assert selects("cell_type_ontology_term_id == 'CL:0000897'") == [0, 2]
+    assert selects("tissue_general in ['brain', 'lung'] and sex == 'female'") == [0, 1]
+    assert selects("sex in ['female', 'male'] and sex == 'female'") == [0, 1]
+    assert selects("sex == 'female' and sex == 'male'") == []
 
 
 def test_translate_gives_a_multivalued_column_the_bare_term() -> None:
     joined = "disease_ontology_term_id in ['MONDO:0005109 || MONDO:0005445']"
-    assert translate(joined, PINS) == {"disease_ontology_term_id": ["MONDO:0005109"]}
+    assert selects(joined) == [0, 1]
     with pytest.raises(Unsupported):
         translate("disease_ontology_term_id == 'MONDO:0001627 || MONDO:0004975'", PINS)
 
@@ -129,10 +150,9 @@ def test_clauses_split_outside_quotes_and_brackets() -> None:
 
 
 def test_translate_reads_quoted_values_and_booleans() -> None:
-    assert translate("tissue == 'blood and lymph'", PINS) == {
-        "tissue": ["blood and lymph"]
-    }
-    assert translate("is_primary_data == True", PINS) == {"is_primary_data": ["True"]}
+    assert selects("tissue == 'blood and lymph'") == [2]
+    primary = translate("is_primary_data == True", PINS)
+    assert primary == census2_sdk.selectors.IsIn(A.obs["is_primary_data"], (True,))
     with pytest.raises(Unsupported):
         translate("tissue == blood", PINS)
 
@@ -159,9 +179,14 @@ def test_answer_lets_an_sdk_defect_fail_the_run() -> None:
 
     with pytest.raises(SourceConflict):
         answer(QUERY, cast("census2_sdk.Census", Broken()), ["d1"], PINS)
-    unindexed = replace(QUERY, obs_filter="is_primary_data == True")
-    with pytest.raises(Unsupported, match="not a catalog column"):
-        answer(unindexed, cast("census2_sdk.Census", Broken()), ["d1"], PINS)
+    # The SDK refuses these selectors before it opens a store.
+    for obs_filter, reason in [
+        ("is_primary_data == True", "is a bool column"),
+        ("soma_joinid == 3", "obs has no column 'soma_joinid'"),
+    ]:
+        refused = replace(QUERY, obs_filter=obs_filter)
+        with pytest.raises(Unsupported, match=reason):
+            answer(refused, cast("census2_sdk.Census", Broken()), ["d1"], PINS)
 
 
 def _run_one(
@@ -376,7 +401,9 @@ def test_answer_reads_obs_through_get_obs(stores: pathlib.Path) -> None:
 
 
 def _lung_cells(census: census2_sdk.Census, sdk: Arrays) -> Arrays:
-    return canonicalize_anndata(census.get_anndata("homo_sapiens", {"tissue": "lung"}))
+    return canonicalize_anndata(
+        census.get_anndata("homo_sapiens", A.obs["tissue"] == "lung")
+    )
 
 
 def _same(census: census2_sdk.Census, sdk: Arrays) -> Arrays:
@@ -524,7 +551,7 @@ def test_answer_reads_var_through_get_var(stores: pathlib.Path) -> None:
         assert np.array_equal(arrays[name], array), name
     one_name = replace(VAR_QUERY, var_filter="feature_name in ['GENE3', 'GENE7']")
     arrays, notes = answer(one_name, census, LUNG, PINS)
-    assert list(arrays["var.feature_length"]) == [1000, 1000] and len(notes) == 1
+    assert list(arrays["var.feature_length"]) == [1000, 1000] and notes == []
     for var_filter in ("feature_length >= 5", "symbol == 'GENE3'"):
         with pytest.raises(Unsupported):
             answer(replace(VAR_QUERY, var_filter=var_filter), census, LUNG, PINS)

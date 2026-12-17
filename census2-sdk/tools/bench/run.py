@@ -43,6 +43,7 @@ from zarr.abc.store import ByteRequest, Store
 from zarr.core.buffer import Buffer, BufferPrototype
 
 import census2_sdk
+from census2_sdk import A
 from census2_sdk import catalog as _catalog
 
 SHAPES = ("single", "cell_type", "open", "corpus_obs", "corpus_x")
@@ -260,10 +261,10 @@ def run(
 
     if shape in ("single", "cell_type"):
         if shape == "single":
-            obs_filter: dict[str, Any] = {"dataset_id": str(rows["dataset_id"].iloc[0])}
+            obs_filter = A.obs["dataset_id"] == str(rows["dataset_id"].iloc[0])
         else:
             cell_type = cell_type or pick_cell_type(source_rows(rows))
-            obs_filter = {"cell_type": cell_type}
+            obs_filter = A.obs["cell_type"] == cell_type
             record["cell_type"] = cell_type
         # The SDK imports open_store by name, so patch both names, and restore them.
         original = _catalog.open_store

@@ -187,7 +187,9 @@ def expected(
     return anndata.concat(parts, join="inner")
 
 
-def query(census: census2_sdk.Census, obs_filter: Any) -> anndata.AnnData:
+def query(
+    census: census2_sdk.Census, obs_filter: SelectorLike | None
+) -> anndata.AnnData:
     """A query that must select cells."""
     result = census.get_anndata("homo_sapiens", obs_filter)
     assert result.n_obs
@@ -235,28 +237,40 @@ def test_exclusion_is_conservative(corpus: dict[str, Path]) -> None:
     assert candidates(census, A.obs["dataset_id"].is_in(["ds-c"])) == ["ds-c"]
 
 
-@pytest.mark.parametrize(
-    "obs_filter",
-    [
-        {"tissue": "lung"},
-        {"disease": "flu"},
+# Each selector, and the same selection as a mapping for the brute force.
+BRUTE_FORCE: list[tuple[SelectorLike, dict[str, str | list[str]]]] = [
+    (A.obs["tissue"] == "lung", {"tissue": "lung"}),
+    (A.obs["disease"].has_any(["flu"]), {"disease": "flu"}),
+    (
+        A.obs["tissue"].is_in(["lung", "kidney"])
+        & A.obs["disease"].has_any(["normal"]),
         {"tissue": ["lung", "kidney"], "disease": "normal"},
+    ),
+    (
+        (A.obs["dataset_id"] == "ds-b") & (A.obs["tissue"] == "lung"),
         {"dataset_id": "ds-b", "tissue": "lung"},
-    ],
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("obs_filter", "mapping"), BRUTE_FORCE, ids=[str(m) for _, m in BRUTE_FORCE]
 )
 def test_get_anndata_matches_brute_force(
-    corpus: dict[str, Path], obs_filter: dict[str, str | list[str]]
+    corpus: dict[str, Path],
+    obs_filter: SelectorLike,
+    mapping: dict[str, str | list[str]],
 ) -> None:
     census = census2_sdk.open_census([corpus["catalog"]])
     result = query(census, obs_filter)
     assert list(result.var_names) == REFERENCE_IDS
     assert result.uns["census2"]["stores_in_catalog"] == 3
-    same(result, expected(corpus, obs_filter))
+    same(result, expected(corpus, mapping))
 
 
 def test_result_shape_and_provenance(corpus: dict[str, Path]) -> None:
     census = census2_sdk.open_census([corpus["catalog"]])
-    result = query(census, {"tissue": "lung"})
+    result = query(census, A.obs["tissue"] == "lung")
     assert result.uns["census2"]["stores_opened"] == 2
     assert result.uns["census2"]["stores_whole"] == 1  # ds-b holds only lung
     assert result.uns["census2"]["sources"] == [str(corpus["catalog"])]
@@ -269,7 +283,7 @@ def test_result_shape_and_provenance(corpus: dict[str, Path]) -> None:
 def test_concurrent_reads_match_one_at_a_time(
     corpus: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    obs_filter = {"tissue": ["lung", "kidney"]}  # selects all three stores
+    obs_filter = A.obs["tissue"].is_in(["lung", "kidney"])  # selects all three stores
     census = census2_sdk.open_census([corpus["catalog"]])
     one = query(census, obs_filter)
 
@@ -315,7 +329,7 @@ def test_stores_in_one_bucket_share_one_client(
         return zarr.storage.LocalStore(corpus["root"], read_only=True)
 
     monkeypatch.setattr(catalog, "client", client)
-    obs_filter = {"tissue": ["lung", "kidney"]}  # selects all three stores
+    obs_filter = A.obs["tissue"].is_in(["lung", "kidney"])  # selects all three stores
     local = query(census2_sdk.open_census([corpus["catalog"]]), obs_filter)
     census = census2_sdk.open_census([corpus["catalog"]])
     names = [Path(uri).name for uri in census.catalog["store_uri"]]
@@ -390,7 +404,9 @@ def test_max_workers_must_be_positive(
 ) -> None:
     census = census2_sdk.open_census([corpus["catalog"]])
     with pytest.raises(ValueError, match="max_workers"):
-        census.get_anndata("homo_sapiens", {"tissue": "lung"}, max_workers=max_workers)
+        census.get_anndata(
+            "homo_sapiens", A.obs["tissue"] == "lung", max_workers=max_workers
+        )
 
 
 OBS_NAMES = [name for name, _ in census2_dataset_writer.OBS_COLUMNS]
@@ -404,7 +420,7 @@ def test_empty_result_when_the_catalog_excludes_every_store(
     var = census.get_var("homo_sapiens")
     # The SDK opens no store for cells.
     monkeypatch.setattr(census2_sdk, "_read_store", None)
-    result = census.get_anndata("homo_sapiens", {"tissue": "brain"})
+    result = census.get_anndata("homo_sapiens", A.obs["tissue"] == "brain")
     assert result.shape == (0, len(REFERENCE_IDS))
     assert list(result.obs.columns) == OBS_NAMES
     assert result.obs.index.name is None
@@ -436,8 +452,8 @@ def test_empty_result_when_the_stores_hold_no_matching_cell(
     their types come from the metadata of the store.
     """
     census = without_tissue(corpus, tmp_path)
-    lung = query(census, {"tissue": "lung"})
-    result = census.get_anndata("homo_sapiens", {"tissue": "brain"})
+    lung = query(census, A.obs["tissue"] == "lung")
+    result = census.get_anndata("homo_sapiens", A.obs["tissue"] == "brain")
     assert result.shape == (0, len(REFERENCE_IDS))
     assert kinds(result.obs) == kinds(lung.obs)
     pd.testing.assert_frame_equal(
@@ -455,7 +471,7 @@ def test_empty_result_holds_the_layers(
     census = census2_sdk.open_census([corpus["catalog"]])
     if opened:
         census = without_tissue(corpus, tmp_path)
-    brain = {"tissue": "brain"}
+    brain = A.obs["tissue"] == "brain"
     result = census.get_anndata("homo_sapiens", brain, layers=["normalized"])
     assert result.uns["census2"]["stores_opened"] == (3 if opened else 0)
     layer = result.layers["normalized"]
@@ -508,7 +524,7 @@ def test_empty_result_has_the_types_of_a_store_read(tmp_path: Path) -> None:
     )
     listed = census2_sdk.open_census([path])
     opened = census2_sdk.open_census([tmp_path / "no-tissue.parquet"])
-    brain = {"tissue": "brain"}
+    brain = A.obs["tissue"] == "brain"
     columns = ["sex", "nnz", "observation_joinid", "is_primary_data", "raw_sum"]
     for layers in ([], ["normalized"]):
         from_list = listed.get_anndata("homo_sapiens", brain, layers=layers)
@@ -533,9 +549,9 @@ def test_empty_result_has_the_types_of_a_store_read(tmp_path: Path) -> None:
 def test_over_exclusion_is_visible(corpus: dict[str, Path]) -> None:
     """The check the harness relies on: drop a true candidate, the result shrinks."""
     census = census2_sdk.open_census([corpus["catalog"]])
-    full = query(census, {"tissue": "lung"})
+    full = query(census, A.obs["tissue"] == "lung")
     census.catalog = census.catalog[census.catalog["dataset_id"] != "ds-a"]
-    mutated = query(census, {"tissue": "lung"})
+    mutated = query(census, A.obs["tissue"] == "lung")
     assert set(mutated.obs_names) < set(full.obs_names)
 
 
@@ -550,9 +566,9 @@ def test_spatial_mix_refused(corpus: dict[str, Path], tmp_path: Path) -> None:
     frame.to_parquet(tmp_path / "catalog.parquet", index=False)
     census = census2_sdk.open_census([tmp_path / "catalog.parquet"])
     with pytest.raises(census2_sdk.SourceConflict, match="spatial"):
-        query(census, {"tissue": "lung"})
+        query(census, A.obs["tissue"] == "lung")
     # Excluding the spatial store makes the rest compose.
-    assert query(census, {"dataset_id": "ds-b"}).n_obs == 25
+    assert query(census, A.obs["dataset_id"] == "ds-b").n_obs == 25
 
 
 def test_store_with_another_var_refused(
@@ -598,7 +614,7 @@ def test_absent_column_raises(corpus: dict[str, Path]) -> None:
     """The catalog keeps a store whose obs lacks the column; the read then raises."""
     census = census2_sdk.open_census([corpus["catalog"]])
     with pytest.raises(ValueError, match=r"obs has no column \['tissue_general'\]"):
-        census.get_anndata("homo_sapiens", {"tissue_general": "lung"})
+        census.get_anndata("homo_sapiens", A.obs["tissue_general"] == "lung")
 
 
 def test_catalog_without_a_column_keeps_the_dataset(
@@ -627,32 +643,32 @@ def test_catalog_without_a_column_keeps_the_dataset(
     # The catalog keeps the store; its cells hold no lung, so the result is empty.
     alone = census2_sdk.open_census([tmp_path / "no-tissue.parquet"])
     assert len(candidates(alone, A.obs["tissue"] == "lung")) == 1
-    assert alone.get_anndata("homo_sapiens", {"tissue": "lung"}).n_obs == 0
+    assert alone.get_anndata("homo_sapiens", A.obs["tissue"] == "lung").n_obs == 0
 
     mixed = census2_sdk.open_census(
         [tmp_path / "full.parquet", tmp_path / "no-tissue.parquet"]
     )
-    result = query(mixed, {"tissue": "lung"})
+    result = query(mixed, A.obs["tissue"] == "lung")
     assert result.uns["census2"]["stores_opened"] == 3
     assert result.n_obs == expected(corpus, {"tissue": "lung"}).n_obs
-    assert query(mixed, {"tissue": "kidney"}).n_obs == 20
+    assert query(mixed, A.obs["tissue"] == "kidney").n_obs == 20
 
     unknown = census2_sdk.open_census(
         [tmp_path / "full.parquet", tmp_path / "no-spatial.parquet"]
     )
-    assert query(unknown, {"tissue": "kidney"}).n_obs == 20
+    assert query(unknown, A.obs["tissue"] == "kidney").n_obs == 20
     with pytest.raises(census2_sdk.SourceConflict, match=r"no spatial.*ds-c"):
-        unknown.get_anndata("homo_sapiens", {"dataset_id": ["ds-a", "ds-c"]})
+        unknown.get_anndata("homo_sapiens", A.obs["dataset_id"].is_in(["ds-a", "ds-c"]))
 
     unpinned = census2_sdk.open_census([tmp_path / "no-version.parquet"])
     with pytest.raises(census2_sdk.SourceConflict, match=r"no gene_reference.*ds-c"):
-        unpinned.get_anndata("homo_sapiens", {"tissue": "kidney"})
+        unpinned.get_anndata("homo_sapiens", A.obs["tissue"] == "kidney")
 
 
-def test_filter_values_can_be_any_iterable(corpus: dict[str, Path]) -> None:
+def test_is_in_takes_any_iterable(corpus: dict[str, Path]) -> None:
     census = census2_sdk.open_census([corpus["catalog"]])
     generator = (t for t in ["lung", "kidney"])
-    result = query(census, {"tissue": generator})
+    result = query(census, A.obs["tissue"].is_in(generator))
     same(result, expected(corpus, {"tissue": ["lung", "kidney"]}))
 
 
@@ -696,7 +712,7 @@ def test_obs_index_is_not_read(
 ) -> None:
     """The SDK decodes no source cell name."""
     keys = log_reads(monkeypatch)
-    query(census2_sdk.open_census([corpus["catalog"]]), {"tissue": "lung"})
+    query(census2_sdk.open_census([corpus["catalog"]]), A.obs["tissue"] == "lung")
     read = read_arrays(keys)
     assert not [k for k in read if k.startswith("obs/_index")]
     assert "obs/observation_joinid/values" in read
@@ -773,14 +789,14 @@ def test_cell_key_checked_on_kept_cells(
     empty = census2_sdk.obs_read.take_rows(node, np.array([], dtype=int))
     assert str(empty.dtype) == str(stored)
     census = census2_sdk.open_census([catalog])
-    result = census.get_anndata("homo_sapiens", {"tissue": "lung"})
+    result = census.get_anndata("homo_sapiens", A.obs["tissue"] == "lung")
     assert result is not None
     assert list(result.obs["observation_joinid"]) == ["l", "m"]
     # A categorical key keeps only the categories of the kept cells.
     assert str(result.obs["observation_joinid"].dtype) == str(stored)
     for tissue in ("kidney", "heart"):
         with pytest.raises(ValueError, match="null or not unique"):
-            census.get_anndata("homo_sapiens", {"tissue": tissue})
+            census.get_anndata("homo_sapiens", A.obs["tissue"] == tissue)
 
 
 @pytest.mark.parametrize("na_value", [pd.NA, np.nan])
@@ -889,12 +905,12 @@ def test_null_is_not_a_value(corpus: dict[str, Path], tmp_path: Path) -> None:
     path = one_store_catalog(tmp_path, adata, "ds-n")
     assert list(catalog.load(path)["tissue"][0]) == ["lung"]
     census = census2_sdk.open_census([path])
-    assert census.get_anndata("homo_sapiens", {"tissue": "nan"}).n_obs == 0
+    assert census.get_anndata("homo_sapiens", A.obs["tissue"] == "nan").n_obs == 0
     rows = census._candidates(
         "homo_sapiens", census2_sdk._plan(A.obs["tissue"] == "lung")
     )
     assert rows["whole"].all()
-    assert query(census, {"tissue": "lung"}).n_obs == 6  # the sharp edge
+    assert query(census, A.obs["tissue"] == "lung").n_obs == 6  # the sharp edge
 
 
 def test_recorded_reference_must_match_the_pin(
@@ -905,29 +921,27 @@ def test_recorded_reference_must_match_the_pin(
     frame.to_parquet(tmp_path / "v47.parquet", index=False)
     census = census2_sdk.open_census([tmp_path / "v47.parquet"])
     with pytest.raises(census2_sdk.SourceConflict, match="v47.*pinned.*v48"):
-        query(census, {"tissue": "lung"})
+        query(census, A.obs["tissue"] == "lung")
     frame["gene_reference_version"] = "GENCODE v48"
     frame.to_parquet(tmp_path / "v48.parquet", index=False)
     census = census2_sdk.open_census([tmp_path / "v48.parquet"])
-    assert query(census, {"tissue": "lung"}).n_obs > 0
+    assert query(census, A.obs["tissue"] == "lung").n_obs > 0
 
 
 # --- the cell counts and count_cells ------------------------------------------
 
-COUNT_FILTERS: list[dict[str, Any]] = [
-    {},
-    {"tissue": "lung"},
-    {"disease": "flu"},  # a member of a multi-valued value
-    {"tissue": ["lung", "kidney"], "disease": "normal"},
-    {"dataset_id": "ds-b", "tissue": "lung"},
-    {"assay_ontology_term_id": "EFO:0009922"},
-    {"tissue": "brain"},  # no store holds the value
+COUNT_FILTERS: list[SelectorLike | None] = [
+    None,
+    *(selector for selector, _ in BRUTE_FORCE),
+    A.obs["assay_ontology_term_id"] == "EFO:0009922",
+    A.obs["tissue"] == "brain",  # no store holds the value
+    ~A.obs["tissue"].is_in(["lung"]) | A.obs["is_primary_data"],
 ]
 
 
 @pytest.mark.parametrize("obs_filter", COUNT_FILTERS)
 def test_count_cells_equals_the_query(
-    corpus: dict[str, Path], obs_filter: dict[str, Any]
+    corpus: dict[str, Path], obs_filter: SelectorLike | None
 ) -> None:
     census = census2_sdk.open_census([corpus["catalog"]])
     result = census.get_anndata("homo_sapiens", obs_filter)
@@ -937,9 +951,9 @@ def test_count_cells_equals_the_query(
 def test_count_cells_of_a_column_that_no_store_holds(corpus: dict[str, Path]) -> None:
     """The count is zero; a read of the stores raises, because they lack the column."""
     census = census2_sdk.open_census([corpus["catalog"]])
-    assert census.count_cells("homo_sapiens", {"cell_type": "T cell"}) == 0
+    assert census.count_cells("homo_sapiens", A.obs["cell_type"] == "T cell") == 0
     with pytest.raises(ValueError, match="obs has no column"):
-        census.get_anndata("homo_sapiens", {"cell_type": "T cell"})
+        census.get_anndata("homo_sapiens", A.obs["cell_type"] == "T cell")
 
 
 def test_cell_counts_add_up_to_n_obs(corpus: dict[str, Path]) -> None:
@@ -959,7 +973,7 @@ def test_cell_counts_add_up_to_n_obs(corpus: dict[str, Path]) -> None:
     assert totals == dict(zip(rows["dataset_version_id"], rows["n_obs"], strict=True))
 
 
-def test_count_cells_with_nulls_and_primary_only(tmp_path: Path) -> None:
+def test_count_cells_with_nulls_and_is_primary_data(tmp_path: Path) -> None:
     adata = make_store("ds-p", 6, REFERENCE_IDS[:3], ["lung"], ["normal"], 7)
     tissue = adata.obs["tissue"].cat.add_categories(["liver"])
     tissue.iloc[:2] = None
@@ -967,29 +981,29 @@ def test_count_cells_with_nulls_and_primary_only(tmp_path: Path) -> None:
     adata.obs["is_primary_data"] = np.array([True, False, True, False, True, True])
     census = census2_sdk.open_census([one_store_catalog(tmp_path, adata, "ds-p")])
     assert census.count_cells("homo_sapiens") == 6
-    assert census.count_cells("homo_sapiens", {"tissue": "lung"}) == 4
-    assert census.count_cells("homo_sapiens", primary_only=True) == 4
-    assert (
-        census.count_cells("homo_sapiens", {"tissue": "lung"}, primary_only=True) == 3
-    )
+    lung, primary = A.obs["tissue"] == "lung", A.obs["is_primary_data"]
+    assert census.count_cells("homo_sapiens", lung) == 4
+    assert census.count_cells("homo_sapiens", primary) == 4
+    assert census.count_cells("homo_sapiens", lung & primary) == 3
+    assert census.count_cells("homo_sapiens", ~lung) == 0  # a null is not counted
     assert census.count_cells("mus_musculus") == 0
     # For an organism without a store, a count gives zero. `get_anndata` and
     # `get_obs` raise the error of `get_var`, with and without a filter.
-    assert census.count_cells("mus_musculus", {"tissue": "lung"}) == 0
+    assert census.count_cells("mus_musculus", A.obs["tissue"] == "lung") == 0
     for call in (census.get_anndata, census.get_obs, census.get_var):
         with pytest.raises(ValueError, match="the sources hold no store of mus_mus"):
             call("mus_musculus")
     for filtered in (census.get_anndata, census.get_obs):
         with pytest.raises(ValueError, match="the sources hold no store of mus_mus"):
-            filtered("mus_musculus", {"tissue": "lung"})
+            filtered("mus_musculus", A.obs["tissue"] == "lung")
 
 
 def test_count_cells_takes_tissue_general(tmp_path: Path) -> None:
     adata = make_store("ds-t", 6, REFERENCE_IDS[:3], ["lung", "retina"], ["normal"], 7)
     adata.obs["tissue_general"] = pd.Categorical(["lung"] * 4 + ["eye"] * 2)
     census = census2_sdk.open_census([one_store_catalog(tmp_path, adata, "ds-t")])
-    assert census.count_cells("homo_sapiens", {"tissue_general": "eye"}) == 2
-    result = census.get_anndata("homo_sapiens", {"tissue_general": "eye"})
+    assert census.count_cells("homo_sapiens", A.obs["tissue_general"] == "eye") == 2
+    result = census.get_anndata("homo_sapiens", A.obs["tissue_general"] == "eye")
     assert result is not None and result.n_obs == 2
 
 
@@ -1012,7 +1026,7 @@ def test_count_cells_reads_the_catalog_that_open_census_read(
 def test_count_cells_refuses_an_uncounted_column(corpus: dict[str, Path]) -> None:
     census = census2_sdk.open_census([corpus["catalog"]])
     with pytest.raises(ValueError, match="development_stage"):
-        census.count_cells("homo_sapiens", {"development_stage": "adult"})
+        census.count_cells("homo_sapiens", A.obs["development_stage"] == "adult")
 
 
 def test_count_cells_needs_the_counts_column(
@@ -1184,7 +1198,7 @@ def test_get_anndata_adds_the_normalized_layer(
 ) -> None:
     census = census2_sdk.open_census([corpus["catalog"]])
     result = census.get_anndata(
-        "homo_sapiens", {"tissue": "lung"}, layers=["normalized"]
+        "homo_sapiens", A.obs["tissue"] == "lung", layers=["normalized"]
     )
     assert result is not None
     none = np.zeros(result.n_obs, dtype=bool)
@@ -1193,7 +1207,7 @@ def test_get_anndata_adds_the_normalized_layer(
         sp.csr_matrix(result.layers["normalized"]).toarray(), want.toarray()
     )
     assert np.allclose(np.asarray(want.sum(axis=1)).ravel(), 1, rtol=1e-3)
-    assert "normalized" not in query(census, {"tissue": "lung"}).layers
+    assert "normalized" not in query(census, A.obs["tissue"] == "lung").layers
 
 
 def test_full_gene_assay_uses_feature_length(tmp_path: Path) -> None:
@@ -1216,7 +1230,7 @@ def test_var_ids_select_genes_in_reference_order(
 ) -> None:
     """The result equals the result with every gene, restricted to the named genes."""
     census = census2_sdk.open_census([corpus["catalog"]])
-    obs_filter = {"tissue": ["lung", "kidney"]}  # selects all three stores
+    obs_filter = A.obs["tissue"].is_in(["lung", "kidney"])  # selects all three stores
     whole = census.get_anndata("homo_sapiens", obs_filter, layers=["normalized"])
     # The SDK removes the other genes of a store before it concatenates the stores.
     concat = anndata.concat
@@ -1260,7 +1274,10 @@ def test_var_ids_select_genes_in_reference_order(
 def test_var_ids_must_name_genes_of_the_reference(corpus: dict[str, Path]) -> None:
     census = census2_sdk.open_census([corpus["catalog"]])
     var_ids = ["ENSG_Z", REFERENCE_IDS[0], "ENSG_A"]
-    for obs_filter in ({"tissue": "lung"}, {"tissue": "brain"}):  # cells, and none
+    for obs_filter in (
+        A.obs["tissue"] == "lung",
+        A.obs["tissue"] == "brain",
+    ):  # cells, and none
         with pytest.raises(ValueError, match=r"no feature_id \['ENSG_A', 'ENSG_Z'\]"):
             census.get_anndata("homo_sapiens", obs_filter, var_ids=var_ids)
     with pytest.raises(TypeError, match="var_ids"):
@@ -1275,7 +1292,7 @@ def test_empty_result_holds_the_genes_of_var_ids(
     census = census2_sdk.open_census([corpus["catalog"]])
     if opened:
         census = without_tissue(corpus, tmp_path)
-    obs_filter = {"tissue": "brain"}
+    obs_filter = A.obs["tissue"] == "brain"
     var_ids = [REFERENCE_IDS[9], REFERENCE_IDS[4]]
     result = census.get_anndata(
         "homo_sapiens", obs_filter, var_ids=var_ids, layers=["normalized"]
@@ -1301,10 +1318,15 @@ def test_unknown_x_layer_is_refused(corpus: dict[str, Path]) -> None:
 
 @pytest.mark.parametrize(
     "obs_filter",
-    [None, {"tissue": "lung"}, {"disease": "flu"}, {"dataset_id": "ds-b"}],
+    [
+        None,
+        A.obs["tissue"] == "lung",
+        A.obs["disease"].has_any(["flu"]),
+        A.obs["dataset_id"] == "ds-b",
+    ],
 )
 def test_get_obs_equals_the_obs_of_get_anndata(
-    corpus: dict[str, Path], obs_filter: dict[str, str] | None
+    corpus: dict[str, Path], obs_filter: SelectorLike | None
 ) -> None:
     """No filter selects three stores, and `lung` selects two."""
     census = census2_sdk.open_census([corpus["catalog"]])
@@ -1318,7 +1340,7 @@ def test_get_obs_equals_the_obs_of_get_anndata(
 def test_get_obs_reads_no_x_and_no_var(corpus: dict[str, Path], tmp_path: Path) -> None:
     """`get_obs` answers from copies of the stores that hold no `X` and no `var`."""
     census = census2_sdk.open_census([corpus["catalog"]])
-    want = census.get_obs("homo_sapiens", {"tissue": "lung"})
+    want = census.get_obs("homo_sapiens", A.obs["tissue"] == "lung")
     assert want is not None
     shutil.copytree(corpus["prefix"], tmp_path / "out")
     for store in (tmp_path / "out").iterdir():
@@ -1326,7 +1348,7 @@ def test_get_obs_reads_no_x_and_no_var(corpus: dict[str, Path], tmp_path: Path) 
         shutil.rmtree(store / "var")
     names = [Path(uri).name for uri in census.catalog["store_uri"]]
     census.catalog["store_uri"] = [str(tmp_path / "out" / name) for name in names]
-    obs = census.get_obs("homo_sapiens", {"tissue": "lung"})
+    obs = census.get_obs("homo_sapiens", A.obs["tissue"] == "lung")
     assert obs is not None
     pd.testing.assert_frame_equal(obs, want)
 
@@ -1336,10 +1358,12 @@ def test_get_obs_reads_the_named_columns_only(
 ) -> None:
     """The result holds the named columns in the given order, and the same cells."""
     census = census2_sdk.open_census([corpus["catalog"]])
-    full = census.get_obs("homo_sapiens", {"tissue": "lung"})
+    full = census.get_obs("homo_sapiens", A.obs["tissue"] == "lung")
     keys = log_reads(monkeypatch)
     columns = ["disease", "dataset_id", "disease"]  # a repeated name counts once
-    obs = census.get_obs("homo_sapiens", {"tissue": "lung"}, column_names=columns)
+    obs = census.get_obs(
+        "homo_sapiens", A.obs["tissue"] == "lung", column_names=columns
+    )
     pd.testing.assert_frame_equal(obs, full[["disease", "dataset_id"]])
     # The SDK reads the filter column `tissue` and leaves it out of the result.
     # It reads no column that the call does not need.
@@ -1357,12 +1381,12 @@ def test_get_obs_returns_no_cell_and_applies_the_checks(
     """An empty frame equals the `obs` of the empty `get_anndata` result."""
     census = census2_sdk.open_census([corpus["catalog"]])
     for opened in (census, without_tissue(corpus, tmp_path)):
-        obs = opened.get_obs("homo_sapiens", {"tissue": "brain"})
+        obs = opened.get_obs("homo_sapiens", A.obs["tissue"] == "brain")
         assert len(obs) == 0 and obs.index.name is None
-        result = opened.get_anndata("homo_sapiens", {"tissue": "brain"})
+        result = opened.get_anndata("homo_sapiens", A.obs["tissue"] == "brain")
         pd.testing.assert_frame_equal(obs, cast("pd.DataFrame", result.obs))
     # The catalog excludes every store, so the names come from the store format.
-    brain = {"tissue": "brain"}
+    brain = A.obs["tissue"] == "brain"
     columns = ["sex", "dataset_id", "sex"]  # A repeated name counts once.
     obs = census.get_obs("homo_sapiens", brain, column_names=columns)
     assert list(obs.columns) == ["sex", "dataset_id"] and len(obs) == 0
@@ -1373,7 +1397,7 @@ def test_get_obs_returns_no_cell_and_applies_the_checks(
     frame.to_parquet(tmp_path / "catalog.parquet", index=False)
     mixed = census2_sdk.open_census([tmp_path / "catalog.parquet"])
     with pytest.raises(census2_sdk.SourceConflict, match="spatial"):
-        mixed.get_obs("homo_sapiens", {"tissue": "lung"})
+        mixed.get_obs("homo_sapiens", A.obs["tissue"] == "lung")
 
 
 # --- get_var ------------------------------------------------------------------
@@ -1404,6 +1428,86 @@ def test_get_var_checks_the_reference_of_every_row(
     other = census2_sdk.open_census([tmp_path / "v47.parquet"])
     with pytest.raises(census2_sdk.SourceConflict, match="v47.*pinned.*v48"):
         other.get_var("homo_sapiens")
+
+
+def test_the_var_filter_selects_the_genes(corpus: dict[str, Path]) -> None:
+    """The genes equal a filter of the whole var, and `var_ids` takes their index."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    full = census.get_var("homo_sapiens")
+    genes = A.var["feature_id"].is_in(REFERENCE_IDS[3:8]) | (
+        A.var["feature_name"] == "GENE15"
+    )
+    want = full["feature_id"].isin(REFERENCE_IDS[3:8]) | (
+        full["feature_name"] == "GENE15"
+    )
+    var = census.get_var("homo_sapiens", genes)
+    pd.testing.assert_frame_equal(var, full[want])
+    lung = A.obs["tissue"] == "lung"
+    result = census.get_anndata("homo_sapiens", lung, var_ids=var.index)
+    pd.testing.assert_frame_equal(cast("pd.DataFrame", result.var), var)
+    every = query(census, lung)
+    columns = np.flatnonzero(want.to_numpy())
+    assert np.array_equal(X(result).toarray(), X(every).toarray()[:, columns])
+
+
+def test_the_var_filter_takes_the_kind_of_a_column_from_its_dtype(
+    corpus: dict[str, Path],
+) -> None:
+    """`A.var.index` is the `feature_id`. A numeric column takes the number predicates."""
+    census = census2_sdk.open_census([corpus["catalog"]])
+    var = census.get_var("homo_sapiens", A.var.index.str.ends_with("7"))
+    assert list(var.index) == [g for g in REFERENCE_IDS if g.endswith("7")]
+    assert len(census.get_var("homo_sapiens", A.var["feature_length"] >= 1000)) == 20
+    with pytest.raises(TypeError, match="number column"):
+        census.get_var("homo_sapiens", A.var["feature_length"].str.contains("1"))
+    with pytest.raises(ValueError, match="var has no column 'symbol'"):
+        census.get_var("homo_sapiens", A.var["symbol"] == "GENE3")
+    with pytest.raises(TypeError, match="column of obs, not of var"):
+        census.get_var("homo_sapiens", A.obs["tissue"] == "lung")
+
+
+def test_get_anndata_reads_only_the_named_columns(
+    corpus: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The result holds the named columns, and the reads take no other column.
+
+    The SDK also reads the selector columns, `dataset_id`, and the cell key. For the
+    normalized layer, it reads `assay_ontology_term_id`, and the result leaves it
+    out when the call does not name it.
+    """
+    census = census2_sdk.open_census([corpus["catalog"]])
+    # The cell key has no value set, so no store is whole and each reads the selector.
+    selector = A.obs["observation_joinid"] != "ds-b-4"
+    every = census.get_anndata("homo_sapiens", selector, layers=["normalized"])
+    keys = log_reads(monkeypatch)
+    result = census.get_anndata(
+        "homo_sapiens", selector, column_names=["disease"], layers=["normalized"]
+    )
+    assert list(result.obs.columns) == ["disease"]
+    pd.testing.assert_frame_equal(
+        cast("pd.DataFrame", result.obs), cast("pd.DataFrame", every.obs)[["disease"]]
+    )
+    assert np.array_equal(
+        cast("Any", result.layers["normalized"]).toarray(),
+        cast("Any", every.layers["normalized"]).toarray(),
+    )
+    read = {k.split("/")[1] for k in read_arrays(keys) if k.startswith("obs/")}
+    needed = {"disease", "observation_joinid", "dataset_id", "assay_ontology_term_id"}
+    assert read == needed
+    none = census.get_anndata(
+        "homo_sapiens", A.obs["tissue"] == "brain", column_names=["sex"]
+    )
+    assert none.n_obs == 0 and list(none.obs.columns) == ["sex"]
+
+
+def test_a_mapping_is_not_a_selector(corpus: dict[str, Path]) -> None:
+    census = census2_sdk.open_census([corpus["catalog"]])
+    mapping = cast("Any", {"tissue": "lung"})
+    for call in (census.get_anndata, census.get_obs, census.count_cells):
+        with pytest.raises(TypeError, match="a selector is a predicate on refs"):
+            call("homo_sapiens", mapping)
+    with pytest.raises(TypeError, match="a selector is a predicate on refs"):
+        census.get_var("homo_sapiens", mapping)
 
 
 # --- get_presence_matrix ------------------------------------------------------
@@ -1482,7 +1586,7 @@ def test_result_of_two_stores_writes_to_h5ad(
 ) -> None:
     """The index of a result has no name, so anndata writes the `obs`."""
     census = census2_sdk.open_census([corpus["catalog"]])
-    result = query(census, {"tissue": "lung"})
+    result = query(census, A.obs["tissue"] == "lung")
     assert result.uns["census2"]["stores_opened"] == 2
     assert result.obs.index.name is None
     result.write_h5ad(tmp_path / "lung.h5ad")
@@ -1498,7 +1602,7 @@ def test_result_of_two_stores_writes_to_h5ad(
     assert list(anndata.read_zarr(tmp_path / "lung.zarr").obs_names) == list(
         result.obs_names
     )
-    obs = census.get_obs("homo_sapiens", {"tissue": "lung"})
+    obs = census.get_obs("homo_sapiens", A.obs["tissue"] == "lung")
     assert obs.index.name is None
 
 

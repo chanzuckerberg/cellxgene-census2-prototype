@@ -10,8 +10,8 @@ This file records the sharp edges of the code, and the scaffolding that the writ
 
 - The catalog holds the distinct values of each indexed column as a list of strings. The bitmaps of
   design 2.2 replace the lists when the catalog size matters.
-- The catalog holds no numeric ranges and the filter accepts no numeric column. The stores hold no
-  `raw_sum`, `nnz`, or the other three columns of design 2.1.
+- The catalog holds no numeric ranges. The catalog test treats a numeric column, such as `nnz`, as
+  unknown, so a selector on it keeps each dataset that its other columns do not exclude.
 
 ## The store format and the writer
 
@@ -115,6 +115,28 @@ zarr has no S3 client. A remote URI goes through `zarr.storage.ObjectStore` over
 the writer. `obstore` reads credentials from the environment and not from an AWS profile, so export
 them first with `aws configure export-credentials --format env`. Set `AWS_REGION` when the bucket
 region is not the default.
+
+## The selectors
+
+The query API has layers, and each layer depends only on the layers before it:
+
+1. **The schema.** `store_format.Obs` names each `obs` column and its kind. `OBS_COLUMNS` and
+   `MULTIVALUED` follow from it.
+2. **The core.** `census2_sdk.selectors` holds the refs, the nodes, `analyze`, `compile`, and
+   `evaluate`. It imports nothing from `census2_sdk`. The caller gives it the kind of each column
+   and the separator of the multi-valued columns: `census2_sdk.OBS_KINDS` gives the kinds of `obs`
+   from the schema, and `get_var` gives the kinds of `var` from the dtypes of `var`. Every
+   capability of the SDK works with the untyped refs of `A`, and the tests of the SDK use them.
+
+The core owns the syntax and the analysis of a selector, and Narwhals owns the semantics and the
+evaluation. The core uses only the public API of Narwhals, with one Narwhals call for each
+operator. `analyze` and `compile` cover each node with an exhaustive `match` and `assert_never`, so
+mypy finds a node that a function does not handle. There is no fallback for an unknown node.
+
+`==` on a ref gives a `Compare` node, also when Python wants a bool, as in a dict lookup.
+`Compare.__bool__` then gives anndata's ref equality when the other side is a ref, and raises
+`TypeError` for a literal. A subclass of the ref base that defines `__eq__` must also set
+`__hash__`, because Python removes the inherited `__hash__` from such a class.
 
 ## The catalog test
 

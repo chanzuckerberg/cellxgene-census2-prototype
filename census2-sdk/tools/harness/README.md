@@ -125,16 +125,17 @@ The driver prints one line for each query:
 | `unsupported` | The SDK cannot express the query. The line names the reason and the component that adds what the query needs. An unsupported query does not fail the run. |
 | `skip` | The catalog holds no store of the experiment's clamp sample |
 
-The adapter translates equality and membership clauses into the SDK's filter mapping and
-adds the clamp as a `dataset_id` filter. A `get_obs` query asks the SDK for the columns
-that the oracle runner asks Census 1 for. A `get_var` query has no clamp, as in the oracle
-runner. A numeric or `!=` clause and a column that the catalog does not index are
-unsupported.
+The adapter translates equality and membership clauses on the `obs` columns into an SDK
+selector, and adds the clamp as a `dataset_id` term. A `get_obs` query asks the SDK for the
+columns that the oracle runner asks Census 1 for. A `get_var` query has no clamp, as in the
+oracle runner. The adapter does not yet translate a numeric or `!=` clause, so such a query
+is unsupported. A column outside the store format, and a clause that the kind of its column
+does not take, such as `is_primary_data == True`, are also unsupported.
 
-A var filter is one equality or membership clause on a column of `var`. The adapter finds
-the genes of the clause in `get_var`. For a `get_anndata` query, it gives their
-`feature_id`s to the SDK as `var_ids`, so the SDK selects the genes. `get_var` takes no
-gene selection, so the adapter selects the genes of a `get_var` query after the read.
+A var filter is a conjunction of equality and membership clauses on the columns of `var`.
+The adapter gives its selector to `get_var`, and the SDK selects the genes. For a
+`get_anndata` query, the adapter gives the `feature_id`s of these genes to the SDK as
+`var_ids`.
 
 When a query selects no cell, each stack returns a result with zero rows. The driver
 compares the two results as it compares any other pair. Thus a column or a type that only
@@ -202,6 +203,5 @@ because a query that selects genes returns part of each row.
 - The deferred corpus entries (identity coordinates, spatial scenes) have no oracle
   serialization. They wait on decision 7 of the design record and on the spatial
   representation (design 6.3).
-- The filters are TileDB-SOMA `value_filter` strings. The Census 2 SDK takes a mapping
-  of indexed column to values. Its adapter answers the entries it can express and
-  reports the rest as unsupported.
+- The filters are TileDB-SOMA `value_filter` strings. The Census 2 SDK takes a selector.
+  Its adapter answers the entries it can translate and reports the rest as unsupported.

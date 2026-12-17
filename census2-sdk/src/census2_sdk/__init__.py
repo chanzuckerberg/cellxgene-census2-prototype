@@ -5,20 +5,42 @@ cannot match. It then opens the remaining stores and concatenates the selected c
 gene position (design 4.1 to 4.4).
 
     import census2_sdk
+    from census2_sdk import A
 
     census = census2_sdk.open_census(sources=["catalog.parquet"])
-    adata = census.get_anndata("homo_sapiens", obs_filter={"tissue": "lung"})
+    lung = A.obs["tissue"] == "lung"
+    adata = census.get_anndata("homo_sapiens", lung & (A.obs["nnz"] >= 500))
 
 A source is a catalog or the manifest of a release. A manifest pins a snapshot of the
 catalog, and the SDK queries that snapshot as it queries a catalog. Thus a release and
 a catalog compose in one call. `census2_sdk.release` defines the manifest.
 
-`obs_filter` maps a catalog column to one value or to a list of values. The SDK selects
-a cell when every column holds one of its values. The columns are the 18 indexed
-columns of design 2.2 and `dataset_id`. A filter grammar is open (design section 8).
+The selector
+------------
+`obs_filter` is a selector on the `obs` columns, or None for every cell
+(`census2_sdk.selectors`). `A` gives a ref for each column, such as `A.obs["tissue"]`.
+The predicates of the refs, and `&`, `|`, and `~`, build the selector.
+`store_format.Obs` names the columns and their kinds. The SDK keeps a cell where the
+selector is true. As in SQL, a comparison with a null gives null, `~` of a null is
+null, and a cell whose result is null stays out.
 
+The SDK checks the selector before it opens a store. A column outside the store
+format, or a predicate that the kind of its column does not take, raises. The SDK then
+uses the columns that the selector reads:
+
+- It evaluates the selector on the value sets of each catalog row
+  (`census2_sdk.value_sets`). This test excludes a dataset where no cell can match, and
+  proves a dataset whole where every cell matches. A whole store reads no selector
+  column.
+- From each remaining store, it reads only the selector columns first, a categorical
+  column as its codes (`census2_sdk.obs_read`). A store that keeps no cell stops there.
+  A selector column that a store does not hold raises ValueError.
+
+The result
+----------
 The result carries the counts in `X` and the pinned gene reference as `var`. Its `obs`
-has the columns that all selected stores hold. `uns["census2"]` has the sources, the
+has the columns that all opened stores hold. A categorical column has only the
+categories that the selected cells use. `uns["census2"]` has the sources, the
 releases among them, the number of catalog rows for the organism, the number of
 stores opened, and the number of them that the catalog proved whole. The cell key
 `(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
@@ -31,24 +53,33 @@ AnnData also has `var` and `uns["census2"]`.
 The stores hold only the counts. `layers=["normalized"]` adds the Census 1
 normalized values in `layers["normalized"]`, calculated on read.
 
-`var_ids` selects genes by `feature_id`. The result then holds only these genes in
-`var`, in `X`, and in each layer, in reference order.
-
-    adata = census.get_anndata("homo_sapiens", var_ids=["ENSG00000141510"])
-
 The writer projects each store onto the reference. Thus every selected store has
 the same genes in `var`. The SDK checks that every store has the same gene identifiers
 in the same order, and concatenates by position. A store's `var` also marks the
 dataset's assayed genes in a `measured` column, and the result leaves that column out,
 because the result spans datasets.
 
+Genes and columns
+-----------------
+`var_ids` selects genes by `feature_id`. The result then holds only these genes in
+`var`, in `X`, and in each layer, in reference order. A selector on the `var` columns
+gives the `feature_id`s through `get_var`. `column_names` names the `obs` columns of
+the result.
+
+    genes = census.get_var("homo_sapiens", A.var["feature_name"].is_in(["CD4", "CD8A"]))
+    adata = census.get_anndata(
+        "homo_sapiens", lung, var_ids=genes.index, column_names=["cell_type"]
+    )
+
+Other calls
+-----------
 `get_obs` returns the `obs` of the selected cells as a DataFrame. It reads no `X`,
 and `column_names` limits the columns that it reads.
 
-    obs = census.get_obs("homo_sapiens", {"tissue": "lung"}, column_names=["sex"])
+    obs = census.get_obs("homo_sapiens", lung, column_names=["sex"])
 
 `get_var` returns the `var` of an organism, which is the pinned gene reference as the
-stores hold it. It reads one store.
+stores hold it. It reads one store. `var_filter` selects genes.
 
     var = census.get_var("homo_sapiens")
 
@@ -58,11 +89,11 @@ organism.
 
     presence = census.get_presence_matrix("homo_sapiens")
 
-`count_cells` counts the selected cells and opens no store. It sums the cell counts
-that each catalog row holds. Its filter takes the columns of
-`catalog.COUNTED` and `dataset_id`.
+`count_cells` counts the selected cells and opens no store. It evaluates the selector
+on the cell counts that each catalog row holds. Its selector takes the columns of
+`catalog.COUNTED`, `dataset_id`, and `is_primary_data`.
 
-    n = census.count_cells("homo_sapiens", {"cell_type": "neutrophil"})
+    n = census.count_cells("homo_sapiens", A.obs["cell_type"] == "neutrophil")
 
 Each store's `obs` holds `dataset_id`, which the writer adds. The SDK refuses a
 store whose `dataset_id` differs from the dataset of its catalog row.
@@ -70,12 +101,10 @@ store whose `dataset_id` differs from the dataset of its catalog row.
 
 import hashlib
 import io
-import operator
 import os
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import reduce
 from typing import Any, cast
 
 import anndata
@@ -93,18 +122,9 @@ from census2_sdk import obs_read
 from census2_sdk import release as _release
 from census2_sdk import selectors as _selectors
 from census2_sdk import value_sets as _value_sets
-from census2_sdk.catalog import CanonicalFilter, Filter, open_store, unrecorded
+from census2_sdk.catalog import open_store, unrecorded
 from census2_sdk.gene_reference import ORGANISMS
-from census2_sdk.selectors import (
-    A,
-    Analysis,
-    IsIn,
-    Kind,
-    Members,
-    Selector,
-    SelectorLike,
-    Truth,
-)
+from census2_sdk.selectors import INDEX, A, Analysis, Kind, SelectorLike
 from census2_sdk.store_format import (
     MEASURED_COLUMN,
     MULTIVALUE_SEP,
@@ -114,6 +134,8 @@ from census2_sdk.store_format import (
 )
 
 __all__ = [
+    "OBS_KINDS",
+    "A",
     "Census",
     "SourceConflict",
     "open_census",
@@ -170,13 +192,18 @@ class Census:
     def get_anndata(
         self,
         organism: str,
-        obs_filter: Filter | None = None,
+        obs_filter: SelectorLike | None = None,
         *,
-        var_ids: Sequence[str] | None = None,
+        column_names: Sequence[str] | None = None,
+        var_ids: Sequence[str] | pd.Index | None = None,
         layers: Sequence[str] = (),
         max_workers: int = 1,
     ) -> anndata.AnnData:
-        """Return the selected cells of `organism` as one AnnData.
+        """Return the cells of `organism` where `obs_filter` is true, as one AnnData.
+
+        `obs_filter` is a selector on the `obs` columns, or None for every cell. A
+        selector that the store format does not accept raises before a store opens
+        (`census2_sdk.selectors.analyze`).
 
         When no cell matches, the result has zero rows. It has the `obs` columns,
         `var`, each layer of `layers`, and `uns["census2"]`. If the SDK opened
@@ -188,9 +215,12 @@ class Census:
         The sources must hold a store of the organism. If they hold none, the call
         raises ValueError, as `get_var` and `get_obs` do.
 
+        `column_names` names the `obs` columns of the result, as in `get_obs`.
+
         `var_ids` names the genes of the result by `feature_id`, which is the index
         of `get_var`. The result holds these genes in `var`, in `X`, and in each
-        layer. Without `var_ids`, the result holds every gene of the reference.
+        layer. Without `var_ids`, the result holds every gene of the reference. To
+        select genes with a selector, give the index of `get_var(organism, var_filter)`.
 
         The genes are in reference order, and the SDK ignores the order and the
         duplicates of `var_ids`. A `feature_id` that the reference does not hold
@@ -203,7 +233,8 @@ class Census:
         `layers` names the layers to add next to the counts. The one layer is
         `normalized`, which the SDK calculates from the counts with the Census 1
         algorithm, without its rounding (`census2_sdk.normalize`). The SDK
-        calculates it from every gene of a cell, also with `var_ids`.
+        calculates it from every gene of a cell, also with `var_ids`. It reads
+        `assay_ontology_term_id`, also when `column_names` does not name it.
 
         `max_workers` is the largest number of stores that the SDK reads at the
         same time, and it must be a positive integer. The result is the same for
@@ -217,7 +248,7 @@ class Census:
             raise ValueError("max_workers must be greater than 0")
         if isinstance(var_ids, str):
             raise TypeError("var_ids must be a sequence of feature_id strings")
-        plan = _plan(_mapping_selector(_catalog.canonicalize(obs_filter)))
+        plan = _plan(obs_filter)
         rows = self._candidates(organism, plan)
         _check_composition(rows, ORGANISMS[organism]["version"])
 
@@ -237,7 +268,7 @@ class Census:
             kept = None  # `var_ids` names every gene, so no store needs a copy
 
         def read(row: dict[str, Any]) -> anndata.AnnData:
-            part = _read_store(row, plan, layers, bucket_clients, genes)
+            part = _read_store(row, plan, layers, bucket_clients, genes, column_names)
             # Concatenation by position needs one `var`: every store's genes, in
             # one order. The check compares every gene, also with `var_ids`. A
             # store that keeps no cell reads no `var`, and its part has `genes`.
@@ -280,7 +311,7 @@ class Census:
             no_counts = sp.csr_matrix((0, len(var)), dtype=np.float32)
             result = anndata.AnnData(
                 X=no_counts,
-                obs=_empty_obs(),
+                obs=_empty_obs(column_names),
                 var=var,
                 layers={name: no_counts.copy() for name in layers},
             )
@@ -296,7 +327,7 @@ class Census:
     def get_obs(
         self,
         organism: str,
-        obs_filter: Filter | None = None,
+        obs_filter: SelectorLike | None = None,
         *,
         column_names: Sequence[str] | None = None,
         max_workers: int = 1,
@@ -304,7 +335,7 @@ class Census:
         """Return the `obs` of the selected cells of `organism`, without a read of `X`.
 
         The frame equals the `obs` of the result of `get_anndata` for the same
-        filter. It has the same cells and the same index, and the SDK applies the
+        selector. It has the same cells and the same index, and the SDK applies the
         same checks. When no cell matches, the frame has zero rows and the same
         columns.
 
@@ -312,7 +343,7 @@ class Census:
         raises ValueError, as `get_anndata` does.
 
         `column_names` names the columns of the result, in that order. From each
-        store, the SDK then reads only these columns, the filter columns,
+        store, the SDK then reads only these columns, the selector columns,
         `dataset_id`, and `observation_joinid`. A store without a named column
         raises ValueError. Without `column_names`, the result has the columns that
         all opened stores hold. If the catalog excluded every store, the columns
@@ -320,7 +351,7 @@ class Census:
 
         `max_workers` has the same function as in `get_anndata`.
         """
-        plan = _plan(_mapping_selector(_catalog.canonicalize(obs_filter)))
+        plan = _plan(obs_filter)
         rows = self._candidates(organism, plan)
         _check_composition(rows, ORGANISMS[organism]["version"])
 
@@ -344,13 +375,22 @@ class Census:
         _string_categories(result)
         return result
 
-    def get_var(self, organism: str) -> pd.DataFrame:
+    def get_var(
+        self, organism: str, var_filter: SelectorLike | None = None
+    ) -> pd.DataFrame:
         """Return the `var` of `organism`: the pinned gene reference, as the stores hold it.
 
         The frame is the `var` of a `get_anndata` result without `var_ids`. Every
         store of one organism holds the same reference (design 1.5), so the SDK
         reads the `var` of one store. The frame leaves out the `measured` column,
         which describes one dataset.
+
+        `var_filter` is a selector on the `var` columns, or None for every gene. The
+        frame then holds the genes where it is true, in reference order. `A.var.index`
+        is the `feature_id`. The kind of each column follows from its dtype: a
+        boolean column is `BOOL`, another numeric column is `NUMBER`, and the other
+        columns and the index are `TEXT`. A column that `var` does not hold raises
+        ValueError.
 
         Every catalog row of the organism must record the gene reference version
         that the SDK pins. Sources that hold no store of the organism raise
@@ -361,7 +401,8 @@ class Census:
             raise ValueError(f"the sources hold no store of {organism}")
         _check_reference(rows, ORGANISMS[organism]["version"])
         row = cast("dict[str, Any]", rows.iloc[0].to_dict())
-        return _read_var(row, _catalog.clients([str(row["store_uri"])]))
+        var = _read_var(row, _catalog.clients([str(row["store_uri"])]))
+        return var if var_filter is None else var.iloc[_select_var(var, var_filter)]
 
     def get_presence_matrix(
         self, organism: str, *, max_workers: int = 1
@@ -397,31 +438,21 @@ class Census:
         datasets = list(rows["dataset_id"].astype(str))
         return pd.DataFrame(np.stack(measured), index=datasets, columns=genes)
 
-    def count_cells(
-        self,
-        organism: str,
-        obs_filter: Filter | None = None,
-        *,
-        primary_only: bool = False,
-    ) -> int:
-        """Return the number of cells of `organism` that match `obs_filter`.
+    def count_cells(self, organism: str, obs_filter: SelectorLike | None = None) -> int:
+        """Return the number of cells of `organism` where `obs_filter` is true.
 
-        The SDK sums the cell counts in the catalog rows and opens no store. A
-        cell matches by the rule of `get_anndata`, and the catalog excludes the
-        same datasets. Thus, without `primary_only`, the count equals the `n_obs`
-        of the result of `get_anndata` when there is one. The count does not
-        apply the checks of design 4.3, because a count joins no matrices.
+        The SDK opens no store. Each catalog row holds the number of cells of each
+        combination of the counted values in its store, and the SDK evaluates the
+        selector once for each combination. A cell matches by the rule of
+        `get_anndata`, so the count equals the `n_obs` of the result of
+        `get_anndata`. The count does not apply the checks of design 4.3, because a
+        count joins no matrices.
 
-        The filter takes the columns of `catalog.COUNTED` and `dataset_id`, and a
-        filter on another column raises ValueError. With `primary_only`, the count
-        includes only the cells whose `is_primary_data` is true. A catalog without
-        the `cell_counts` column raises ValueError.
+        The selector takes the columns of `catalog.COUNTED`, `dataset_id`, and
+        `is_primary_data`. A selector on another column raises ValueError. A
+        catalog without the `cell_counts` column raises ValueError.
         """
-        selector = _mapping_selector(_catalog.canonicalize(obs_filter))
-        if primary_only:
-            primary = Truth(A.obs["is_primary_data"])
-            selector = primary if selector is None else selector & primary
-        plan = _plan(selector)
+        plan = _plan(obs_filter)
         counted = {"dataset_id", "is_primary_data", *_catalog.COUNTED}
         uncounted = [] if plan is None else sorted(plan.analysis.columns - counted)
         if uncounted:
@@ -527,7 +558,8 @@ def _check_reference(rows: pd.DataFrame, pinned: str) -> None:
 
 
 # The kind of each `obs` column for a selector, from the store format. A
-# multi-valued column takes `has_any` and `has_all`.
+# multi-valued column takes `has_any` and `has_all`. The obs index is not a key, so a
+# selector cannot read it: the result replaces it with the cell key.
 _KIND_OF_TYPE = {
     ColType.CATEGORY: Kind.TEXT,
     ColType.STRING: Kind.TEXT,
@@ -564,17 +596,6 @@ def _plan(obs_filter: SelectorLike | None) -> _Plan | None:
         _selectors.compile(obs_filter, sep=MULTIVALUE_SEP),
         _selectors.compile(obs_filter, sep=MULTIVALUE_SEP, catalog=True),
     )
-
-
-def _mapping_selector(obs_filter: CanonicalFilter) -> Selector | None:
-    """The selector of a filter mapping: each column holds one of its values."""
-    terms: list[Selector] = [
-        Members(A.obs[column], "any", tuple(sorted(values)))
-        if column in MULTIVALUED
-        else IsIn(A.obs[column], tuple(sorted(values)))
-        for column, values in obs_filter.items()
-    ]
-    return reduce(operator.and_, terms) if terms else None
 
 
 def _n_obs(obs: zarr.Group) -> int:
@@ -765,19 +786,25 @@ def _read_store(
     layers: Sequence[str],
     bucket_clients: _catalog.Clients | None,
     genes: pd.Index,
+    column_names: Sequence[str] | None = None,
 ) -> anndata.AnnData:
     """The selected cells of one store. `X` holds the counts on the reference genes.
 
     `var` holds only the index, the `feature_id`s, which is all that `get_anndata`
     compares. `get_anndata` reads the var columns from one store. `layers` names
     the layers to calculate from the counts. `bucket_clients` holds the obstore clients
-    of the query (`catalog.clients`).
+    of the query (`catalog.clients`). `column_names` names the `obs` columns, as in
+    `_obs_frame`, and the normalized layer also reads `assay_ontology_term_id`.
 
     A store that selects no cell reads no `var` and no data of `X`. Its part has zero
     rows, and `genes`, the genes of the reference, as its `var`.
     """
     group = _open_row_store(row, bucket_clients)
-    obs, keep = _read_obs(group, row, plan)
+    named = None if column_names is None else list(dict.fromkeys(column_names))
+    needed = named
+    if named is not None and "normalized" in layers:
+        needed = list(dict.fromkeys([*named, "assay_ontology_term_id"]))
+    obs, keep = _read_obs(group, row, plan, needed)
     var_group = group["var"]
     if not isinstance(var_group, zarr.Group):
         raise TypeError(f"{row['store_uri']}: var must be an encoded dataframe")
@@ -795,8 +822,43 @@ def _read_store(
         if full_gene.any():
             length = np.asarray(read_elem(var_group["feature_length"]), dtype=np.int64)
         computed["normalized"] = _normalize.normalized(x, full_gene, length)
-
+    if named is not None:
+        obs = obs[named]
     return anndata.AnnData(X=x, obs=obs, var=var, layers=computed)
+
+
+def _var_kinds(var: pd.DataFrame) -> dict[str | None, Kind]:
+    """The kind of each `var` column for a selector, from its dtype.
+
+    A boolean column is `BOOL`, another numeric column is `NUMBER`, and the other
+    columns and the index (the key `None`) are `TEXT`.
+    """
+    kinds: dict[str | None, Kind] = {None: Kind.TEXT}
+    for name, dtype in var.dtypes.items():
+        if pd.api.types.is_bool_dtype(dtype):
+            kinds[str(name)] = Kind.BOOL
+        elif pd.api.types.is_numeric_dtype(dtype):
+            kinds[str(name)] = Kind.NUMBER
+        else:
+            kinds[str(name)] = Kind.TEXT
+    return kinds
+
+
+def _select_var(var: pd.DataFrame, var_filter: SelectorLike) -> np.ndarray:
+    """The positions of the genes of `var` where `var_filter` is true.
+
+    The selector reads the columns of `var`, and the index as `A.var.index`. A
+    column that `var` does not hold raises ValueError.
+    """
+    analysis = _selectors.analyze(var_filter, "var", _var_kinds(var))
+    columns = {
+        name: var.index.to_series() if name == INDEX else var[name]
+        for name in sorted(analysis.columns)
+    }
+    table = pa.Table.from_pandas(pd.DataFrame(columns), preserve_index=False)
+    expr = _selectors.compile(var_filter, sep=MULTIVALUE_SEP)
+    values, _ = _selectors.evaluate(table, expr, analysis)
+    return np.flatnonzero(values)
 
 
 def _read_var(row: dict[str, Any], bucket_clients: _catalog.Clients) -> pd.DataFrame:
@@ -859,7 +921,7 @@ def _check_cell_key(obs: pd.DataFrame, store_uri: str) -> None:
         raise ValueError(f"{store_uri}: observation_joinid is null or not unique")
 
 
-def _gene_positions(genes: pd.Index, var_ids: Sequence[str]) -> np.ndarray:
+def _gene_positions(genes: pd.Index, var_ids: Sequence[str] | pd.Index) -> np.ndarray:
     """The positions in `genes` of the `feature_id`s of `var_ids`, in increasing order."""
     wanted = set(var_ids)
     unknown = sorted(wanted - set(genes))
