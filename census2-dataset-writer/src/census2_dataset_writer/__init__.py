@@ -154,9 +154,10 @@ files of the output block that receives the row. The second pass is the
 write. anndata asks for one output block at a time, and the block comes from
 its files.
 
-An output block ends when it holds the mean number of nonzero values of a
-source block, or the largest row count of a source block. Thus the memory
-use of the sort also follows the block size. The
+An output block ends at one of two limits. The first limit is the mean number
+of nonzero values in a source block. The second limit is the largest row
+count of a source block. Thus the memory use of the sort also follows the
+block size. The
 files hold 8 bytes for each stored value of a float32 `X`, and 16 bytes for
 each cell. `write` puts them in a temporary directory under `scratch` and
 deletes them when it returns. A dataset whose cells are already in order
@@ -279,8 +280,8 @@ BLOCK_BYTES = 64 * 1024**2
 # on it: a store's location is its dataset version alone. v2 adds the fixed `obs`
 # schema, the Census 1 cell filters, `tissue_general`, the count statistics, the
 # `measured` column of `var`, and `X/indices` in the smallest unsigned integer
-# type that holds the gene count. v3 sorts the cells of a store by `CELL_ORDER`
-# and makes the `observation_joinid` the index of `obs`, in place of a column.
+# type that holds the gene count. v3 sorts the cells of a store by `CELL_ORDER`.
+# v3 also makes the `observation_joinid` the index of `obs`, in place of a column.
 RECIPE = "v3"
 
 # The `obs` columns that give the order of the cells in a store, the most

@@ -22,9 +22,9 @@ has the columns that all selected stores hold. `uns["census2"]` has the sources,
 releases among them, the number of catalog rows for the organism, and the number of
 stores opened. The cell
 key `(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
-`<dataset_id>_<observation_joinid>`. A store holds the `observation_joinid` of each
-cell as the index of its `obs` (`CELL_KEY`), and the SDK reads the cell key from that
-index.
+`<dataset_id>_<observation_joinid>`. In a store, the index of `obs`
+(`CELL_KEY`) holds the `observation_joinid` of each cell. The SDK reads the cell key
+from that index.
 
 When no cell matches, `get_anndata` returns an AnnData with zero rows, and `get_obs`
 returns a DataFrame with zero rows. Both have the `obs` columns with their types. The
@@ -100,8 +100,8 @@ __all__ = [
 
 PathLike = str | os.PathLike[str]
 
-# The name of the index of a store's `obs`, which holds the `observation_joinid`
-# of each cell.
+# The name of the index of a store's `obs`. The index holds the
+# `observation_joinid` of each cell.
 CELL_KEY = OBS_INDEX
 
 
@@ -169,9 +169,9 @@ class Census:
         When no cell matches, the result has zero rows. It has the `obs` columns,
         `var`, each layer of `layers`, and `uns["census2"]`. If the SDK opened
         stores, `obs` has the columns that all of them hold. If the catalog
-        excluded every store, `obs` has the columns of the store format: the
-        columns that `store_format.OBS_COLUMNS` lists, and then the cell key
-        (`CELL_KEY`) as a string column. `var` then comes from a call to `get_var`.
+        excluded every store, `obs` has the columns of the store format. These
+        are the columns that `store_format.OBS_COLUMNS` lists, and then the cell
+        key (`CELL_KEY`) as a string column. `var` then comes from a call to `get_var`.
 
         The sources must hold a store of the organism. If they hold none, the call
         raises ValueError, as `get_var` and `get_obs` do.
@@ -530,8 +530,8 @@ def _read_obs(
     name. `column_names` names the columns of the frame. Without it, the frame has
     every column of the store, and then `observation_joinid`.
 
-    A store holds the `observation_joinid` of each cell as the index of `obs`,
-    under the name `CELL_KEY`, and the frame holds it as a column. The index of
+    In a store, the index of `obs` holds the `observation_joinid` of each cell,
+    under the name `CELL_KEY`. The frame holds it as a column. The index of
     the store must have that name, and the SDK identifies the cell key by it.
     """
     store_uri = str(row["store_uri"])

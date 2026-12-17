@@ -79,8 +79,8 @@ data on a spatial assay), and the store keeps only the cells that pass. The rece
 that each filter drops in `dropped_cells`, and the run report totals them. The round-trip check
 finds each store cell in the source by its `observation_joinid`. That value is the index of the
 store's `obs` and a column of the source `obs`. The number dropped must equal the receipt's total,
-and the check does not apply the filters itself. The `observation_joinid` is the only link from a
-store cell to its source cell, because a store holds no source cell name, such as a barcode. On
+and the check does not apply the filters itself. A store holds no source cell name, such as a barcode. Thus the
+`observation_joinid` is the only link from a store cell to its source cell. On
 Census 1 LTS `2025-11-08`, the filters drop
 32,069 cells from 6 of 1,258 datasets. Each of the 6 stores then holds the Census 1 cell count.
 
