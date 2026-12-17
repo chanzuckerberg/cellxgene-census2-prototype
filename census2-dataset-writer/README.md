@@ -101,9 +101,9 @@ columns that Census 1 copies, the `tissue_general` pair, and five statistics of 
 `census2_sdk.store_format.OBS_COLUMNS` lists them, each with its `ColType`.
 
 - The index of `obs` is the `observation_joinid` of each cell, as plain strings, and its name is
-  `census2_sdk.store_format.OBS_INDEX`. It is the one string array that a store holds for each cell, so `obs`
-  has no `observation_joinid` column. A store holds no source cell name, such as a barcode, and
-  the source h5ad keeps it. `anndata.read_zarr` gives the `observation_joinid` as `obs_names`.
+  `census2_sdk.store_format.OBS_INDEX`. The index is the one string array that a store holds for each cell,
+  and it takes the place of an `observation_joinid` column. The source cell names, such as
+  barcodes, stay in the source h5ad. `anndata.read_zarr` gives the `observation_joinid` as `obs_names`.
 - Each column has a fixed type. `is_primary_data` is `bool`. `nnz` and `n_measured_vars` are
   `int64`, and `raw_sum`, `raw_mean_nnz`, and `raw_variance_nnz` are `float64`. Every other column
   is a categorical whose categories are the observed values, sorted, as strings.

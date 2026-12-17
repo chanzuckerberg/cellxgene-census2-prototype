@@ -156,8 +156,9 @@ its files.
 
 The first pass sizes the output blocks from the `nnz` column of `obs`. That
 column does not count the explicit zeros that a source stores, so the size is
-an estimate. The files record the number of stored values of each row. After
-the first pass, the sort divides an output block that holds more stored values
+an estimate. The files record the number of stored values of each row.
+
+After the first pass, the sort divides an output block that holds more stored values
 than the largest source block. Each block of the write thus holds at most the
 stored values of one source block. As a result, the memory use of the sort
 also follows the block size.
@@ -580,11 +581,11 @@ def project_obs(
     NumPy `bool` for `is_primary_data`.
 
     The source `observation_joinid` becomes the index of `obs`, as plain
-    strings, under the name `OBS_INDEX`. It is thus the one string array that a
-    store holds for each cell, and `obs` has no column of that name. The source
-    index, which holds the cell names of the dataset such as barcodes, goes.
-    Every other source column goes also, and the result reports those columns
-    in `dropped_obs_columns`.
+    strings, under the name `OBS_INDEX`. The index is thus the one string array
+    that a store holds for each cell. It takes the place of a column of that
+    name. The source index, which holds the cell names of the dataset such
+    as barcodes, goes. Every other source column goes also, and the result
+    reports those columns in `dropped_obs_columns`.
 
     It raises `ValueError` when the source lacks a schema column, when a column
     holds a null, when `is_primary_data` is not boolean, or when
@@ -1112,8 +1113,8 @@ def _spill_rows(
 def _block_rows(stem: Path, j: int, first: int, n_rows: int) -> npt.NDArray[np.int64]:
     """The content of the rows file of output block `j`, in file order.
 
-    Each row of the result holds the store position of one cell and the number
-    of its stored values.
+    For each cell, the result holds the store position and the number of
+    stored values.
 
     `first` is the store position of the first row of the block. Raises
     `ValueError` when the file does not hold exactly the `n_rows` rows of the

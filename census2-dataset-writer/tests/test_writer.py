@@ -1422,7 +1422,7 @@ def test_a_block_of_the_sorted_write_holds_the_values_of_one_source_block(
 
     out: Any = result.X
     blocks = [sp.csr_matrix(out.blocks[i].compute()) for i in range(out.numblocks[0])]
-    # A source block stores 88 values. Twelve rows of zeros store 480 together.
+    # A source block stores 88 values, and the twelve rows of zeros store 480 together.
     assert max(int(block.indptr[-1]) for block in blocks) <= 88
     got = sp.vstack(blocks).tocsr()
     expected = whole[order]

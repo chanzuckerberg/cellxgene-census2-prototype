@@ -177,7 +177,7 @@ def row_digests(x: sp.csr_matrix, positions: np.ndarray) -> np.ndarray:
     2^64. The sum is the same for every order of the values in the row.
 
     Two rows with equal nonzero values at equal genes have equal digests. Two
-    rows that differ get different digests, except for a collision of the
+    rows with different values get different digests, except for a collision of the
     64-bit sums.
     """
     x = x.copy()
@@ -302,7 +302,6 @@ def check(
         arrays = {key, *(name for name, _ in schema)}
         if set(zroot["obs"].keys()) != arrays:
             fail("obs", f"holds {sorted(zroot['obs'].keys())}, not {sorted(arrays)}")
-        # The source position of each cell of the store.
         source_pos = source_keys.get_indexer(pd.Index(b.index.astype(str)))
         if (source_pos < 0).any() or len(set(source_pos)) != len(source_pos):
             fail("obs", f"{key} does not name one source cell for each store cell")

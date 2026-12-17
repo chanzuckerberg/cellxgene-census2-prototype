@@ -1462,7 +1462,7 @@ def test_the_cell_key_comes_from_the_index_of_obs(corpus: dict[str, Path]) -> No
 
 
 def test_a_store_with_another_index_is_refused(tmp_path: Path) -> None:
-    """A store that holds source cell names in the index gives no cell key."""
+    """The SDK expects `observation_joinid` as the index, and source cell names raise an error."""
     adata = make_store("ds-o", 4, REFERENCE_IDS[:3], ["lung"], ["normal"], 6)
     obs = cast("pd.DataFrame", adata.obs)
     obs["observation_joinid"] = obs.index.to_numpy()

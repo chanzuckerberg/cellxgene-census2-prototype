@@ -794,7 +794,7 @@ def test_the_schema_names_each_column_type_of_the_store_format(
 
 
 def test_a_string_column_stops_the_build(tmp_path: Path) -> None:
-    """The store format has no string column, because the cell key is the `obs` index."""
+    """The cell key is the `obs` index, so each column type is categorical, boolean, or numeric."""
     obs = pd.DataFrame({"barcode": pd.array(["x", "y"])}, index=["c0", "c1"])
     anndata.AnnData(obs=obs).write_zarr(tmp_path / "store.zarr")
     group = zarr.open_group(tmp_path / "store.zarr", mode="r")["obs"]
