@@ -27,9 +27,13 @@ SDK only reads it. `tools/build_catalog.py` is the prototype stand-in for the ca
 It reads a prefix that holds `<dataset_version_id>.zarr` stores. It reads no receipt.
 
 ```bash
-eval "$(aws configure export-credentials --profile <profile> --format env)"
-python census2-sdk/tools/build_catalog.py s3://bucket/prefix/ catalog.parquet
+python census2-sdk/tools/build_catalog.py s3://bucket/prefix/ catalog.parquet --profile <profile>
 ```
+
+`--profile` reads with the credentials of an AWS profile, and it needs `boto3`. `--anonymous` reads a
+public bucket without credentials. Without these flags, the builder reads the credentials from the
+environment. Set `AWS_REGION` to the region of the bucket. It has priority over the region of the
+profile.
 
 Each row holds the identity of the dataset, the organism, the spatial flag, `n_obs`, and the
 `gene_reference_version`. It also holds the distinct values of the 18 indexed columns of design 2.2.
@@ -156,6 +160,34 @@ of stores opened is 0.
 
 The sources must hold a store of the organism. If they hold none, `get_anndata` and `get_obs` raise
 `ValueError`, as `get_var` does. `count_cells` returns 0 for that organism.
+
+## Read a public or a private bucket
+
+`storage_options` gives the access options of each bucket. The key is the URL of the bucket, and the
+value holds keyword arguments of `obstore.store.from_url`. One query can read a public bucket and a
+private bucket:
+
+```python
+import boto3
+from obstore.auth.boto3 import Boto3CredentialProvider
+
+session = boto3.Session(profile_name="my-profile")
+census = census2_sdk.open_census(
+    sources=["s3://public/catalog.parquet", "s3://private/catalog.parquet"],
+    storage_options={
+        "s3://public": {"skip_signature": True, "region": "us-west-2"},
+        "s3://private": {
+            "credential_provider": Boto3CredentialProvider(session),
+            "region": "us-west-2",
+        },
+    },
+)
+```
+
+The key is the scheme and the host of a URI. A key that matches no source and no store has no effect.
+With `Boto3CredentialProvider`, the region of the profile applies unless the options name a region.
+
+A bucket without options reads its credentials and its region from the environment.
 
 ## Read `obs` only
 

@@ -15,9 +15,13 @@ in the same pass that reads the values for the catalog row.
 
     python census2-sdk/tools/build_catalog.py s3://bucket/prefix/ catalog.parquet
 
-A remote prefix needs the `s3` extra and credentials in the environment.
+A remote prefix needs the `s3` extra. By default, the credentials come from the
+environment. `--anonymous` reads a public bucket without credentials. `--profile` takes
+the credentials of an AWS profile, and it needs `boto3`.
 """
 
+import argparse
+import os
 import pathlib
 import sys
 from typing import Any
@@ -29,7 +33,18 @@ import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import zarr
 from anndata.io import read_elem
 
-from census2_sdk.catalog import COUNTED, COUNTS, INDEXED, is_remote, open_store
+from census2_sdk.catalog import (
+    COUNTED,
+    COUNTS,
+    INDEXED,
+    StorageOptions,
+    bucket_url,
+    check_storage_options,
+    clients,
+    is_remote,
+    open_store,
+    remote_store,
+)
 from census2_sdk.gene_reference import TAXON_TO_ORGANISM
 
 # The declared type keeps a column that no store holds as a string in every catalog.
@@ -39,13 +54,12 @@ COUNT_ENTRY = pa.struct(
 )
 
 
-def _stores(prefix: str) -> list[str]:
+def _stores(prefix: str, storage_options: StorageOptions) -> list[str]:
     """Names of the `.zarr` stores directly under `prefix`."""
     if is_remote(prefix):
+        store = remote_store(prefix, storage_options)
         import obstore
-        import obstore.store
 
-        store = obstore.store.from_url(prefix)
         listing = obstore.list_with_delimiter(store, "")
         names = [p.rstrip("/") for p in listing["common_prefixes"]]
     else:
@@ -77,18 +91,27 @@ def summary_record(
     return record
 
 
-def build(prefix: str, out: str | pathlib.Path | None = None) -> pd.DataFrame:
+def build(
+    prefix: str,
+    out: str | pathlib.Path | None = None,
+    *,
+    storage_options: StorageOptions | None = None,
+) -> pd.DataFrame:
     """One catalog row for each store under `prefix`.
 
     The store's summary record supplies `dataset_id`, `dataset_version_id`, and
     `gene_reference_version`. The store's `obs` and `uns` supply the rest, the
-    cell counts included.
+    cell counts included. `storage_options` has the same function as in
+    `census2_sdk.open_census`.
     """
     prefix = prefix.rstrip("/")
+    options = check_storage_options(storage_options)
+    names = _stores(prefix, options)
+    bucket_clients = clients([f"{prefix}/{name}" for name in names], options)
     rows: list[dict[str, Any]] = []
-    for name in _stores(prefix):
+    for name in names:
         store_uri = f"{prefix}/{name}"
-        group = open_store(store_uri)
+        group = open_store(store_uri, bucket_clients)
         record = summary_record(group, name)
         row, cells = summarize(group)
         rows.append(
@@ -202,12 +225,46 @@ def _categorical(values: pd.Series) -> pd.Categorical:
     return cat.rename_categories(str)
 
 
+def _profile_options(profile: str) -> dict[str, Any]:
+    """The obstore options that read with the credentials of an AWS profile.
+
+    The provider gives obstore the region of the profile, and obstore then does not
+    read `AWS_REGION`. The options name that region when it is set, so it has priority.
+    """
+    import boto3  # an optional package
+    from obstore.auth.boto3 import Boto3CredentialProvider
+
+    session = boto3.Session(profile_name=profile)
+    options: dict[str, Any] = {"credential_provider": Boto3CredentialProvider(session)}
+    if region := os.environ.get("AWS_REGION"):
+        options["region"] = region
+    return options
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print(__doc__, file=sys.stderr)
-        return 2
-    frame = build(argv[0], argv[1])
-    print(f"{len(frame)} rows -> {argv[1]}")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("prefix", help="the directory or the URL that holds the stores")
+    parser.add_argument("out", help="the Parquet file to write")
+    access = parser.add_mutually_exclusive_group()
+    access.add_argument(
+        "--anonymous", action="store_true", help="read a public bucket unsigned"
+    )
+    access.add_argument("--profile", help="read with the credentials of an AWS profile")
+    args = parser.parse_args(argv)
+    if args.profile == "":
+        parser.error("--profile needs the name of a profile")
+    if (args.anonymous or args.profile) and not is_remote(args.prefix):
+        parser.error("--anonymous and --profile need a remote prefix")
+    options: dict[str, Any] = {}
+    if args.anonymous:
+        options = {"skip_signature": True}
+    elif args.profile:
+        options = _profile_options(args.profile)
+    storage_options = {bucket_url(args.prefix): options} if options else None
+    frame = build(args.prefix, args.out, storage_options=storage_options)
+    print(f"{len(frame)} rows -> {args.out}")
     return 0
 
 

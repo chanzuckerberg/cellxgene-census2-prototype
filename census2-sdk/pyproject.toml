@@ -68,3 +68,8 @@ files = [
     "tools/bench",
 ]
 mypy_path = ["tools"]
+
+[[tool.mypy.overrides]]
+# boto3 is optional, and it ships no type information.
+module = ["boto3.*", "botocore.*"]
+ignore_missing_imports = true

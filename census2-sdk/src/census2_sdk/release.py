@@ -135,7 +135,9 @@ def _strings(values: list[Any]) -> list[str | None]:
     return [None if value is None else str(value) for value in values]
 
 
-def open_manifest(source: str, raw: bytes) -> tuple[Manifest, io.BytesIO]:
+def open_manifest(
+    source: str, raw: bytes, storage_options: catalog.StorageOptions | None = None
+) -> tuple[Manifest, io.BytesIO]:
     """The manifest in `raw`, and the content of the catalog snapshot that it pins.
 
     `raw` is the content of `source`. The snapshot is `CATALOG_NAME` in the directory
@@ -143,7 +145,8 @@ def open_manifest(source: str, raw: bytes) -> tuple[Manifest, io.BytesIO]:
     and its rows must name the stores of the manifest. The rows of each organism must
     record the one gene reference version that the manifest gives for that organism.
     The manifest must name no other organism. Each failure raises `ReleaseError`, and
-    the message names `source`.
+    the message names `source`. `storage_options` has the same function as in
+    `open_census`.
     """
     try:
         manifest = validate_manifest(json.loads(raw))
@@ -152,7 +155,7 @@ def open_manifest(source: str, raw: bytes) -> tuple[Manifest, io.BytesIO]:
             f"{source} is not a catalog and not a release manifest: {e}"
         ) from e
     try:
-        snapshot = catalog.read(_sibling(source, CATALOG_NAME))
+        snapshot = catalog.read(_sibling(source, CATALOG_NAME), storage_options)
     except FileNotFoundError as e:
         raise ReleaseError(f"{source}: the release holds no {CATALOG_NAME}") from e
     pinned = manifest["files"][CATALOG_NAME]
