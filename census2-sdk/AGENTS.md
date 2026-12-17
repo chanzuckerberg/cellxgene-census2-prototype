@@ -108,8 +108,32 @@ does not remap genes.
 
 `anndata.io.sparse_dataset` over a CSR group reads the full `indptr`. It then reads only the `data`
 and `indices` of the selected rows, so a query does not load the whole `X`. `var` is read whole, and
-`obs` is read by column (see the next section). `read_lazy` is not used because it does not
+`obs` is read by column (see "The obs read"). `read_lazy` is not used because it does not
 round-trip in anndata 0.13 (see the writer's `AGENTS.md`).
+
+zarr has no S3 client. A remote URI goes through `zarr.storage.ObjectStore` over `obstore`, as in
+the writer. `obstore` reads credentials from the environment and not from an AWS profile, so export
+them first with `aws configure export-credentials --format env`. Set `AWS_REGION` when the bucket
+region is not the default.
+
+## The catalog test
+
+`census2_sdk.value_sets` tests an obs selector against the catalog with the selector itself. For
+each catalog row of the organism, it makes a table of every combination of the row's value sets, for
+the columns of the selector. Narwhals evaluates the catalog compile of the selector on all the tables
+at once. A column without a value set, such as a numeric column, is a null of its type in the store
+format. A row where every combination is false is excluded. A row where every combination is true
+and no column is unknown is whole: the SDK reads no selector column of its store. This one test
+prunes `&`, `|`, and `~`.
+
+Each compiled operation gives null for a null input, so the test is sound. The catalog compile makes
+each `is_null` and `is_not_null` an unknown value, because the value sets hold no null. When the
+evaluation raises, every row of the organism stays and none is whole. A row whose table would pass
+`MAX_COMBINATIONS` rows makes its largest sets unknown until the table fits, so the row stays sound
+and is not whole.
+
+A whole store keeps its null cells, because the proof relies on the store format's rule that an
+indexed column holds no null. A store that the writer did not write can break that rule.
 
 ## The obs read
 
@@ -120,7 +144,8 @@ with `read_elem`. A store read has two rounds:
    categorical column gives only its codes when the store has as many categories as the catalog row
    lists: the store format gives a categorical column its observed values, sorted, as its
    categories, so the row's sorted list is the categories. `dataset_id` is not in the catalog's
-   value sets, so it reads its own categories.
+   value sets, so it reads its own categories. A store that the catalog test proved whole reads
+   no column in this round, and keeps every cell.
 2. For the kept cells only, the SDK reads the other columns of the result, `dataset_id` for its
    check, and the cell key. A categorical column of the result holds only the categories that the
    kept cells use.
@@ -133,11 +158,6 @@ columns that all opened stores hold. `anndata.concat` gives the object dtype to 
 column without a category, so the SDK then sets string categories, as a read gives. The number of
 cells of a store comes from the metadata of the `obs` index. A selector column that a store does
 not hold raises `ValueError`.
-
-zarr has no S3 client. A remote URI goes through `zarr.storage.ObjectStore` over `obstore`, as in
-the writer. `obstore` reads credentials from the environment and not from an AWS profile, so export
-them first with `aws configure export-credentials --format env`. Set `AWS_REGION` when the bucket
-region is not the default.
 
 ## Sharp edges: types
 

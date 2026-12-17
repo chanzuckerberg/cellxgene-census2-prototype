@@ -19,9 +19,9 @@ columns of design 2.2 and `dataset_id`. A filter grammar is open (design section
 
 The result carries the counts in `X` and the pinned gene reference as `var`. Its `obs`
 has the columns that all selected stores hold. `uns["census2"]` has the sources, the
-releases among them, the number of catalog rows for the organism, and the number of
-stores opened. The cell
-key `(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
+releases among them, the number of catalog rows for the organism, the number of
+stores opened, and the number of them that the catalog proved whole. The cell key
+`(dataset_id, observation_joinid)` is in `obs`, and `obs_names` is
 `<dataset_id>_<observation_joinid>`.
 
 When no cell matches, `get_anndata` returns an AnnData with zero rows, and `get_obs`
@@ -82,6 +82,7 @@ import anndata
 import narwhals as nw
 import numpy as np
 import pandas as pd
+import pyarrow as pa  # type: ignore[import-untyped]  # pyarrow has no types
 import scipy.sparse as sp
 import zarr
 from anndata.io import read_elem, sparse_dataset
@@ -91,7 +92,8 @@ from census2_sdk import normalize as _normalize
 from census2_sdk import obs_read
 from census2_sdk import release as _release
 from census2_sdk import selectors as _selectors
-from census2_sdk.catalog import CanonicalFilter, Filter, members, open_store, unrecorded
+from census2_sdk import value_sets as _value_sets
+from census2_sdk.catalog import CanonicalFilter, Filter, open_store, unrecorded
 from census2_sdk.gene_reference import ORGANISMS
 from census2_sdk.selectors import (
     A,
@@ -101,6 +103,7 @@ from census2_sdk.selectors import (
     Members,
     Selector,
     SelectorLike,
+    Truth,
 )
 from census2_sdk.store_format import (
     MEASURED_COLUMN,
@@ -214,9 +217,8 @@ class Census:
             raise ValueError("max_workers must be greater than 0")
         if isinstance(var_ids, str):
             raise TypeError("var_ids must be a sequence of feature_id strings")
-        canonical = _catalog.canonicalize(obs_filter)
-        rows = _catalog.exclude(self.catalog, organism, canonical)
-        plan = _plan(_mapping_selector(canonical))
+        plan = _plan(_mapping_selector(_catalog.canonicalize(obs_filter)))
+        rows = self._candidates(organism, plan)
         _check_composition(rows, ORGANISMS[organism]["version"])
 
         records = cast("list[dict[str, Any]]", rows.to_dict("records"))
@@ -287,6 +289,7 @@ class Census:
             "releases": dict(self.releases),
             "stores_in_catalog": int((self.catalog["organism"] == organism).sum()),
             "stores_opened": len(rows),
+            "stores_whole": int(rows["whole"].sum()),
         }
         return result
 
@@ -317,9 +320,8 @@ class Census:
 
         `max_workers` has the same function as in `get_anndata`.
         """
-        canonical = _catalog.canonicalize(obs_filter)
-        rows = _catalog.exclude(self.catalog, organism, canonical)
-        plan = _plan(_mapping_selector(canonical))
+        plan = _plan(_mapping_selector(_catalog.canonicalize(obs_filter)))
+        rows = self._candidates(organism, plan)
         _check_composition(rows, ORGANISMS[organism]["version"])
 
         records = cast("list[dict[str, Any]]", rows.to_dict("records"))
@@ -354,7 +356,7 @@ class Census:
         that the SDK pins. Sources that hold no store of the organism raise
         ValueError.
         """
-        rows = _catalog.exclude(self.catalog, organism, None)
+        rows = _catalog.organism_rows(self.catalog, organism)
         if not len(rows):
             raise ValueError(f"the sources hold no store of {organism}")
         _check_reference(rows, ORGANISMS[organism]["version"])
@@ -382,7 +384,7 @@ class Census:
         compare the gene identifiers of each store.
         """
         genes = self.get_var(organism).index
-        rows = _catalog.exclude(self.catalog, organism, None)
+        rows = _catalog.organism_rows(self.catalog, organism)
         uris = list(rows["store_uri"].astype(str))
         bucket_clients = _catalog.clients(uris)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -415,26 +417,48 @@ class Census:
         includes only the cells whose `is_primary_data` is true. A catalog without
         the `cell_counts` column raises ValueError.
         """
-        canonical = _catalog.canonicalize(obs_filter)
-        uncounted = sorted(set(canonical) - {"dataset_id", *_catalog.COUNTED})
+        selector = _mapping_selector(_catalog.canonicalize(obs_filter))
+        if primary_only:
+            primary = Truth(A.obs["is_primary_data"])
+            selector = primary if selector is None else selector & primary
+        plan = _plan(selector)
+        counted = {"dataset_id", "is_primary_data", *_catalog.COUNTED}
+        uncounted = [] if plan is None else sorted(plan.analysis.columns - counted)
         if uncounted:
             raise ValueError(f"the catalog counts no {uncounted}; use get_anndata")
         counts = self._cell_counts()
-        candidates = _catalog.exclude(self.catalog, organism, canonical)
-        rows = counts[
-            counts["dataset_version_id"].isin(candidates["dataset_version_id"])
-        ]
-        if primary_only:
-            rows = rows[rows["is_primary_data"].astype(bool)]
-        keep = np.ones(len(rows), dtype=bool)
-        for column, wanted in canonical.items():
-            if column == "dataset_id":
-                continue  # the catalog answered it
-            # Test each distinct value once; a null's code -1 indexes the last False.
-            codes, values = pd.factorize(rows[column])
-            by_value = [_hit(v, column, wanted) for v in values]
-            keep &= np.array(by_value + [False], dtype=bool)[codes]
-        return int(rows["n_cells"].to_numpy()[keep].sum())
+        scoped = _catalog.organism_rows(self.catalog, organism)
+        rows = counts[counts["dataset_version_id"].isin(scoped["dataset_version_id"])]
+        n_cells = rows["n_cells"].to_numpy()
+        if plan is None:
+            return int(n_cells.sum())
+        # Each entry is one group of cells that share the counted values, so the
+        # selector evaluates once for each entry. A null is a group of its own.
+        dataset_ids = dict(
+            zip(scoped["dataset_version_id"], scoped["dataset_id"], strict=True)
+        )
+        names = sorted(plan.analysis.columns - {"dataset_id"})
+        entries = pa.Table.from_pandas(rows[names], preserve_index=False)
+        entries = entries.append_column(
+            "dataset_id",
+            pa.array(rows["dataset_version_id"].map(dataset_ids), type=pa.string()),
+        )
+        values, _ = _selectors.evaluate(entries, plan.expr, plan.analysis)
+        return int(n_cells[values].sum())
+
+    def _candidates(self, organism: str, plan: "_Plan | None") -> pd.DataFrame:
+        """The catalog rows of `organism` that can hold a selected cell.
+
+        The value sets of each row decide (`census2_sdk.value_sets`). The `whole`
+        column is true for a row whose every cell matches, and the SDK reads no
+        selector column of its store. Without a plan, every row is whole.
+        """
+        rows = _catalog.organism_rows(self.catalog, organism)
+        if plan is None:
+            return rows.assign(whole=True)
+        records = cast("list[dict[str, Any]]", rows.to_dict("records"))
+        keep, whole = _value_sets.test(records, plan.catalog_expr, plan.analysis)
+        return rows[keep].assign(whole=whole[keep])
 
     def _cell_counts(self) -> pd.DataFrame:
         """The cell count entries of all sources, from the catalog content."""
@@ -502,11 +526,6 @@ def _check_reference(rows: pd.DataFrame, pinned: str) -> None:
         )
 
 
-def _hit(value: Any, column: str, wanted: frozenset[str]) -> bool:  # noqa: ANN401  # one cell of a pandas column
-    """True when one cell's value holds a wanted member. A null holds none."""
-    return not pd.isna(value) and bool(wanted & set(members(str(value), column)))
-
-
 # The kind of each `obs` column for a selector, from the store format. A
 # multi-valued column takes `has_any` and `has_all`.
 _KIND_OF_TYPE = {
@@ -524,10 +543,15 @@ OBS_KINDS: Mapping[str | None, Kind] = {
 
 @dataclass(frozen=True)
 class _Plan:
-    """The plan of an obs selector: its columns, and its expression for the stores."""
+    """The plan of an obs selector: its analysis, and its expressions.
+
+    `expr` evaluates the selector on the cells of a store, and `catalog_expr` on the
+    value sets of the catalog rows (`census2_sdk.value_sets`).
+    """
 
     analysis: Analysis
     expr: nw.Expr
+    catalog_expr: nw.Expr
 
 
 def _plan(obs_filter: SelectorLike | None) -> _Plan | None:
@@ -535,7 +559,11 @@ def _plan(obs_filter: SelectorLike | None) -> _Plan | None:
     if obs_filter is None:
         return None
     analysis = _selectors.analyze(obs_filter, "obs", OBS_KINDS)
-    return _Plan(analysis, _selectors.compile(obs_filter, sep=MULTIVALUE_SEP))
+    return _Plan(
+        analysis,
+        _selectors.compile(obs_filter, sep=MULTIVALUE_SEP),
+        _selectors.compile(obs_filter, sep=MULTIVALUE_SEP, catalog=True),
+    )
 
 
 def _mapping_selector(obs_filter: CanonicalFilter) -> Selector | None:
@@ -571,13 +599,14 @@ def _select(
 ) -> tuple[np.ndarray, dict[str, obs_read.ColumnData]]:
     """Round 1: the positions of the selected cells of one store.
 
-    Without a plan, the store keeps every cell and reads no column. Otherwise the
-    SDK reads the columns of the selector and evaluates it. A selector column that
+    Without a plan, or for a row that the catalog proved whole, the store keeps
+    every cell and reads no column. Otherwise the SDK reads the columns of the
+    selector and evaluates it. A selector column that
     the store does not hold raises `ValueError`. The columns that it read go back
     with the positions, so that round 2 does not read them again.
     """
     store_uri = str(row["store_uri"])
-    if plan is None:
+    if plan is None or row["whole"]:
         return np.arange(_n_obs(obs)), {}
     held = cast("list[str]", obs.attrs["column-order"])
     names = sorted(plan.analysis.columns)

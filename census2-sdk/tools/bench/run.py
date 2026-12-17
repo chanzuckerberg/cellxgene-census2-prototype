@@ -275,11 +275,7 @@ def run(
             census2_sdk.__dict__["open_store"] = original
             _catalog.open_store = original
         t2 = time.monotonic()
-        record["stores_opened"] = len(
-            _catalog.exclude(
-                census.catalog, ORGANISM, _catalog.canonicalize(obs_filter)
-            )
-        )
+        record["stores_opened"] = int(adata.uns["census2"]["stores_opened"])
         record["cells"] = int(adata.n_obs)
     else:
         read: Callable[[str], int] = {

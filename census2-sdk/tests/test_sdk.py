@@ -28,6 +28,7 @@ from zarr.core.buffer import Buffer, BufferPrototype
 
 import census2_sdk
 from census2_sdk import catalog
+from census2_sdk.selectors import A, SelectorLike
 
 REFERENCE_IDS = [f"ENSG{j:011d}" for j in range(20)]
 
@@ -216,18 +217,22 @@ def test_catalog_rows(corpus: dict[str, Path]) -> None:
     assert set(frame["gene_reference_version"]) == {"GENCODE v48"}
 
 
+def candidates(census: census2_sdk.Census, selector: SelectorLike) -> list[str]:
+    """The datasets that the catalog keeps for `selector`."""
+    plan = census2_sdk._plan(selector)
+    return list(census._candidates("homo_sapiens", plan)["dataset_id"])
+
+
 def test_exclusion_is_conservative(corpus: dict[str, Path]) -> None:
-    frame = catalog.load(corpus["catalog"])
-    kept = catalog.exclude(frame, "homo_sapiens", {"tissue": "lung"})
-    assert list(kept["dataset_id"]) == ["ds-a", "ds-b"]
-    kept = catalog.exclude(frame, "homo_sapiens", {"disease": "flu"})
-    assert list(kept["dataset_id"]) == ["ds-b"]  # membership in "normal ||  flu"
-    kept = catalog.exclude(frame, "homo_sapiens", {"tissue_general": "lung"})
-    assert len(kept) == 3  # an absent column proves nothing
-    kept = catalog.exclude(frame, "homo_sapiens", {"dataset_id": ["ds-c"]})
-    assert list(kept["dataset_id"]) == ["ds-c"]
-    with pytest.raises(ValueError, match="not a catalog column"):
-        catalog.exclude(frame, "homo_sapiens", {"donor_id": "x"})
+    census = census2_sdk.open_census([corpus["catalog"]])
+    assert census._candidates("homo_sapiens", None)["whole"].all()
+    assert candidates(census, A.obs["tissue"] == "lung") == ["ds-a", "ds-b"]
+    flu = A.obs["disease"].has_any(["flu"])
+    assert candidates(census, flu) == ["ds-b"]  # membership in "normal ||  flu"
+    # An absent column, and a column without a value set, prove nothing.
+    assert len(candidates(census, A.obs["tissue_general"] == "lung")) == 3
+    assert len(candidates(census, A.obs["donor_id"] == "x")) == 3
+    assert candidates(census, A.obs["dataset_id"].is_in(["ds-c"])) == ["ds-c"]
 
 
 @pytest.mark.parametrize(
@@ -253,6 +258,7 @@ def test_result_shape_and_provenance(corpus: dict[str, Path]) -> None:
     census = census2_sdk.open_census([corpus["catalog"]])
     result = query(census, {"tissue": "lung"})
     assert result.uns["census2"]["stores_opened"] == 2
+    assert result.uns["census2"]["stores_whole"] == 1  # ds-b holds only lung
     assert result.uns["census2"]["sources"] == [str(corpus["catalog"])]
     assert result.obs.index.is_unique
     assert X(result).dtype == np.float32
@@ -620,8 +626,7 @@ def test_catalog_without_a_column_keeps_the_dataset(
 
     # The catalog keeps the store; its cells hold no lung, so the result is empty.
     alone = census2_sdk.open_census([tmp_path / "no-tissue.parquet"])
-    lung = catalog.canonicalize({"tissue": "lung"})
-    assert len(catalog.exclude(alone.catalog, "homo_sapiens", lung)) == 1
+    assert len(candidates(alone, A.obs["tissue"] == "lung")) == 1
     assert alone.get_anndata("homo_sapiens", {"tissue": "lung"}).n_obs == 0
 
     mixed = census2_sdk.open_census(
@@ -871,7 +876,12 @@ def test_rows_read_runs_as_ranges(
 
 
 def test_null_is_not_a_value(corpus: dict[str, Path], tmp_path: Path) -> None:
-    """A null obs value is absent from the catalog and matches no filter."""
+    """A null obs value is absent from the catalog and matches no term.
+
+    The store format holds no null in an indexed column, and the proof that every
+    cell of a store matches relies on that rule. This store breaks the rule, so a
+    store that the value sets prove whole keeps the null cells.
+    """
     adata = make_store("ds-n", 6, REFERENCE_IDS[:3], ["lung"], ["normal"], 5)
     tissue = adata.obs["tissue"].cat.add_categories(["liver"])
     tissue.iloc[:2] = None
@@ -880,7 +890,11 @@ def test_null_is_not_a_value(corpus: dict[str, Path], tmp_path: Path) -> None:
     assert list(catalog.load(path)["tissue"][0]) == ["lung"]
     census = census2_sdk.open_census([path])
     assert census.get_anndata("homo_sapiens", {"tissue": "nan"}).n_obs == 0
-    assert query(census, {"tissue": "lung"}).n_obs == 4
+    rows = census._candidates(
+        "homo_sapiens", census2_sdk._plan(A.obs["tissue"] == "lung")
+    )
+    assert rows["whole"].all()
+    assert query(census, {"tissue": "lung"}).n_obs == 6  # the sharp edge
 
 
 def test_recorded_reference_must_match_the_pin(
