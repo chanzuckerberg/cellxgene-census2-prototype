@@ -769,6 +769,22 @@ def _gene_positions(genes: pd.Index, var_ids: Sequence[str]) -> np.ndarray:
 # These limits are fixed. Tune them when stores change their row order or chunk size.
 MAX_RUNS = 256
 RUN_THREADS = 16  # range reads in flight for one store
+MAX_RUN_THREADS = 64  # range reads in flight for one store whose runs are small
+# Above RUN_THREADS, the reads in flight for one store hold this many stored values.
+RUN_VALUES_IN_FLIGHT = 10_000_000
+
+
+def _run_threads(spans: list[slice]) -> int:
+    """The range reads to keep in flight for the spans of one store.
+
+    A store with many small runs waits for S3 more than it decodes, so it gains from
+    more reads in flight. A store with large runs holds more memory with each read in
+    flight. Thus the count rises above RUN_THREADS only while the reads in flight hold
+    no more than RUN_VALUES_IN_FLIGHT stored values, by the median run.
+    """
+    median = int(np.median([span.stop - span.start for span in spans]))
+    by_size = min(MAX_RUN_THREADS, RUN_VALUES_IN_FLIGHT // max(median, 1))
+    return min(max(RUN_THREADS, by_size), 2 * len(spans))
 
 
 def _rows(node: zarr.Array[Any] | zarr.Group, keep: np.ndarray) -> sp.csr_matrix:
@@ -805,12 +821,12 @@ def _rows(node: zarr.Array[Any] | zarr.Group, keep: np.ndarray) -> sp.csr_matrix
     spans = [slice(int(indptr[run[0]]), int(indptr[run[-1] + 1])) for run in runs]
 
     # A zarr slice read blocks the thread that calls it, so one thread reads one span at
-    # a time. This pool keeps as many as RUN_THREADS spans of the store in flight.
+    # a time. This pool keeps as many as `_run_threads(spans)` spans of the store in flight.
     # `get_anndata` calls this function from one thread for each store that it reads.
-    # Thus a query has no more than max_workers * RUN_THREADS span reads in flight.
+    # Thus a query has no more than max_workers * MAX_RUN_THREADS span reads in flight.
     # On 103 stores, the pool decreases the wall time of a query by 5 to 60 percent.
     # It adds as much as 10 percent of CPU time.
-    with ThreadPoolExecutor(min(RUN_THREADS, 2 * len(spans))) as pool:
+    with ThreadPoolExecutor(_run_threads(spans)) as pool:
         # `map` submits each read at once, so both arrays are in flight before the wait.
         pending = [pool.map(array.__getitem__, spans) for array in (data, indices)]
         kept_data, kept_indices = (
