@@ -151,10 +151,12 @@ def test_clauses_split_outside_quotes_and_brackets() -> None:
 
 def test_translate_reads_quoted_values_and_booleans() -> None:
     assert selects("tissue == 'blood and lymph'") == [2]
-    primary = translate("is_primary_data == True", PINS)
-    assert primary == census2_sdk.selectors.IsIn(A.obs["is_primary_data"], (True,))
-    with pytest.raises(Unsupported):
-        translate("tissue == blood", PINS)
+    truth = census2_sdk.selectors.Truth(A.obs["is_primary_data"])
+    assert translate("is_primary_data == True", PINS) == truth
+    assert translate("is_primary_data == False", PINS) == ~truth
+    for refused in ["is_primary_data in [True, False]", "tissue == blood"]:
+        with pytest.raises(Unsupported):
+            translate(refused, PINS)
 
 
 QUERY = BoundQuery(
@@ -181,7 +183,7 @@ def test_answer_lets_an_sdk_defect_fail_the_run() -> None:
         answer(QUERY, cast("census2_sdk.Census", Broken()), ["d1"], PINS)
     # The SDK refuses these selectors before it opens a store.
     for obs_filter, reason in [
-        ("is_primary_data == True", "is a bool column"),
+        ("nnz == 'many'", "is a number column"),
         ("soma_joinid == 3", "obs has no column 'soma_joinid'"),
     ]:
         refused = replace(QUERY, obs_filter=obs_filter)

@@ -129,9 +129,11 @@ comparison build selectors from `A`.
   comparisons, `is_between`, and `is_in`. A boolean column takes `&`, `|`, and `~`.
 - A multi-valued column, such as `disease`, takes `has_any` and `has_all`. `==` with a literal
   raises `TypeError`, and mypy reports it with the error code `deprecated`.
-- Each typed ref class subclasses the private ref base of the core, not `Ref`, so it does not
-  inherit the predicates of other kinds. `acc.py` imports private names of `selectors.py`. Both
-  modules belong to the SDK, so this seam is internal.
+- Each typed ref class subclasses `BaseRef` of the core, not `Ref`, so it does not inherit the
+  predicates of other kinds. `acc.py` uses only public names of `selectors.py`: `BaseRef`, which
+  holds `==`, `!=`, `hash`, and `_comparison` for the operators of a subclass; `TruthOperators`,
+  which gives `&`, `|`, and `~` to a boolean ref; and the node classes. A typed layer of another
+  schema can use the same names.
 
 mypy checks the typed layer through `# type: ignore[...]` lines in `tests/test_acc.py`. Strict mode
 reports an ignore that is not used, so each line proves its error. Two limits of mypy apply:

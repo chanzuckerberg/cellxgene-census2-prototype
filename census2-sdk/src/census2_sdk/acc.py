@@ -38,25 +38,18 @@ from anndata.acc import AdAcc, AdRef
 
 from census2_sdk.selectors import (
     A,
-    And,
+    BaseRef,
     Between,
     Closed,
     Compare,
     IsIn,
     Members,
-    Not,
     Op,
-    Or,
     Ref,
-    SelectorLike,
     StrNamespace,
-    Truth,
+    TruthOperators,
     Value,
-    _as_ref,
-    _BaseRef,
-    _compare,
-    _or_not_implemented,
-    _selector,
+    as_ref,
 )
 from census2_sdk.store_format import KINDS, MULTIVALUE_SEP, Obs
 
@@ -82,7 +75,7 @@ __all__ = [
 Number = int | float
 
 
-class CategoryRef(_BaseRef):
+class CategoryRef(BaseRef):
     """A column of labels, such as `tissue`: `==`, `!=`, `is_in`, and `.str`."""
 
     def __eq__(self, other: str | AdRef[Any, Any]) -> Compare:  # type: ignore[override]
@@ -91,7 +84,7 @@ class CategoryRef(_BaseRef):
     def __ne__(self, other: str | AdRef[Any, Any]) -> Compare:  # type: ignore[override]
         return super().__ne__(other)
 
-    __hash__ = _BaseRef.__hash__
+    __hash__ = BaseRef.__hash__
 
     def is_in(self, values: Iterable[str]) -> IsIn:
         """The value is one of `values`."""
@@ -108,7 +101,7 @@ class StringRef(CategoryRef):
     """A column of distinct strings (`observation_joinid`), with the same predicates."""
 
 
-class MultiValueRef(_BaseRef):
+class MultiValueRef(BaseRef):
     """A multi-valued column, such as `disease`: a cell holds members joined by ' || '.
 
     `has_any` and `has_all` test it. `==` and `!=` with a literal raise `TypeError`,
@@ -132,10 +125,10 @@ class MultiValueRef(_BaseRef):
         )
 
     def _ref_compare(self, op: Op, other: object) -> Compare:
-        node = _compare(self, op, other)
-        if node is not None and _as_ref(node.value) is None:
+        node = self._comparison(op, other)
+        if node is not NotImplemented and as_ref(node.value) is None:
             self._refuse(op.value)
-        return _or_not_implemented(node)
+        return node
 
     @overload  # type: ignore[override]
     def __eq__(self, other: AdRef[Any, Any]) -> Compare: ...
@@ -153,10 +146,10 @@ class MultiValueRef(_BaseRef):
     def __ne__(self, other: object) -> Compare:
         return self._ref_compare(Op.NE, other)
 
-    __hash__ = _BaseRef.__hash__
+    __hash__ = BaseRef.__hash__
 
 
-class _NumberRef(_BaseRef):
+class _NumberRef(BaseRef):
     """A numeric column: comparisons with a number, `is_between`, and `is_in`."""
 
     def __eq__(self, other: Number | AdRef[Any, Any]) -> Compare:  # type: ignore[override]
@@ -165,19 +158,19 @@ class _NumberRef(_BaseRef):
     def __ne__(self, other: Number | AdRef[Any, Any]) -> Compare:  # type: ignore[override]
         return super().__ne__(other)
 
-    __hash__ = _BaseRef.__hash__
+    __hash__ = BaseRef.__hash__
 
     def __lt__(self, other: Number) -> Compare:
-        return _or_not_implemented(_compare(self, Op.LT, other))
+        return self._comparison(Op.LT, other)
 
     def __le__(self, other: Number) -> Compare:
-        return _or_not_implemented(_compare(self, Op.LE, other))
+        return self._comparison(Op.LE, other)
 
     def __gt__(self, other: Number) -> Compare:
-        return _or_not_implemented(_compare(self, Op.GT, other))
+        return self._comparison(Op.GT, other)
 
     def __ge__(self, other: Number) -> Compare:
-        return _or_not_implemented(_compare(self, Op.GE, other))
+        return self._comparison(Op.GE, other)
 
     def is_between(
         self, lower: Number, upper: Number, closed: Closed = "both"
@@ -198,7 +191,7 @@ class FloatRef(_NumberRef):
     """A floating-point column, such as `raw_sum`."""
 
 
-class BoolRef(_BaseRef):
+class BoolRef(TruthOperators, BaseRef):
     """A boolean column, such as `is_primary_data`: the ref itself is a predicate.
 
     `&`, `|`, and `~` combine it with other selectors. `==` takes a ref only.
@@ -210,22 +203,7 @@ class BoolRef(_BaseRef):
     def __ne__(self, other: AdRef[Any, Any]) -> Compare:  # type: ignore[override]
         return super().__ne__(other)
 
-    __hash__ = _BaseRef.__hash__
-
-    def __and__(self, other: SelectorLike) -> And:
-        return And(Truth(self), _selector(other))
-
-    def __rand__(self, other: SelectorLike) -> And:
-        return And(_selector(other), Truth(self))
-
-    def __or__(self, other: SelectorLike) -> Or:
-        return Or(Truth(self), _selector(other))
-
-    def __ror__(self, other: SelectorLike) -> Or:
-        return Or(_selector(other), Truth(self))
-
-    def __invert__(self) -> Not:
-        return ~Truth(self)
+    __hash__ = BaseRef.__hash__
 
 
 def _bindings(cls: type) -> dict[str, Any]:

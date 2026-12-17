@@ -32,7 +32,7 @@ from scipy import sparse
 import census2_sdk
 from census2_sdk import A
 from census2_sdk.gene_reference import ORGANISMS
-from census2_sdk.selectors import Selector
+from census2_sdk.selectors import Kind, Selector, Truth
 from harness.canonical import (
     Arrays,
     canonicalize_anndata,
@@ -89,7 +89,8 @@ def clauses(value_filter: str) -> list[str]:
 def translate(value_filter: str, pins: dict[str, Any]) -> Selector:
     """The selector of a conjunction of equality and membership clauses on `obs`.
 
-    Each clause names one obs column and its literal values. A multi-valued column
+    Each clause names one obs column and its literal values. A boolean column takes
+    the bare ref for `== True` and its negation for `== False`. A multi-valued column
     takes the bare term of the pin, and a cell matches when the term is a member of
     its value. The Census 1 filter lists the joined values that hold the term
     (`<column>_matches` in the pins), because Census 1 compares the whole string.
@@ -100,9 +101,21 @@ def translate(value_filter: str, pins: dict[str, Any]) -> Selector:
             if values != pins.get(f"{column}_matches"):
                 raise Unsupported(f"no bare term is pinned for {column} = {values}")
             terms.append(A.obs[column].has_any([pins[column]]))
+        elif census2_sdk.OBS_KINDS.get(column) is Kind.BOOL:
+            terms.append(_truth(column, values))
         else:
             terms.append(A.obs[column].is_in(values))
     return functools.reduce(operator.and_, terms)
+
+
+def _truth(column: str, values: list[Any]) -> Selector:
+    """The selector of a clause on a boolean column: the bare ref, or its negation."""
+    wanted = set(values)
+    if wanted == {True}:
+        return Truth(A.obs[column])
+    if wanted == {False}:
+        return ~A.obs[column]
+    raise Unsupported(f"a boolean column takes True or False: {column} in {values}")
 
 
 def translate_var(var_filter: str, columns: Iterable[str]) -> Selector:

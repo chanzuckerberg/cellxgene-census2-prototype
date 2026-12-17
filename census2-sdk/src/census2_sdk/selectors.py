@@ -77,6 +77,7 @@ __all__ = [
     "A",
     "Analysis",
     "And",
+    "BaseRef",
     "Between",
     "Closed",
     "Compare",
@@ -94,8 +95,11 @@ __all__ = [
     "StrNamespace",
     "StrOp",
     "Truth",
+    "TruthOperators",
     "Value",
     "analyze",
+    "as_ref",
+    "as_selector",
     "compile",
     "evaluate",
     "members_pattern",
@@ -170,16 +174,16 @@ class _Node:
     __slots__ = ()
 
     def __and__(self, other: "SelectorLike") -> "And":
-        return And(cast("Selector", self), _selector(other))
+        return And(cast("Selector", self), as_selector(other))
 
     def __rand__(self, other: "SelectorLike") -> "And":
-        return And(_selector(other), cast("Selector", self))
+        return And(as_selector(other), cast("Selector", self))
 
     def __or__(self, other: "SelectorLike") -> "Or":
-        return Or(cast("Selector", self), _selector(other))
+        return Or(cast("Selector", self), as_selector(other))
 
     def __ror__(self, other: "SelectorLike") -> "Or":
-        return Or(_selector(other), cast("Selector", self))
+        return Or(as_selector(other), cast("Selector", self))
 
     def __invert__(self) -> "Not":
         return Not(cast("Selector", self))
@@ -204,7 +208,7 @@ class Compare(_Node):
 
         A dict lookup, `in`, and a set ask for it. Any other node raises `TypeError`.
         """
-        other = _as_ref(self.value) if self.op in (Op.EQ, Op.NE) else None
+        other = as_ref(self.value) if self.op in (Op.EQ, Op.NE) else None
         if other is None:
             return super().__bool__()
         return _same_ref(self.ref, other) == (self.op is Op.EQ)
@@ -316,7 +320,7 @@ type SelectorLike = Selector | AdRef[Any, Any]
 _PLAIN: AdAcc[AdRef[Any, Any]] = AdAcc()
 
 
-def _selector(value: object) -> Selector:
+def as_selector(value: object) -> Selector:
     """`value` as a node. A ref is a predicate on its boolean column (`Truth`)."""
     if isinstance(value, _Node):
         return cast("Selector", value)
@@ -328,7 +332,7 @@ def _selector(value: object) -> Selector:
     )
 
 
-def _as_ref(value: object) -> AdRef[Any, Any] | None:
+def as_ref(value: object) -> AdRef[Any, Any] | None:
     """`value` as a ref: a ref, or a string that names one, such as `"obs.tissue"`."""
     if isinstance(value, AdRef):
         return value
@@ -350,24 +354,30 @@ def _same_ref(left: AdRef[Any, Any], right: AdRef[Any, Any]) -> bool:
     return _plain(left) == _plain(right) and bool(left.idx == right.idx)
 
 
-class _BaseRef(AdRef[Hashable, AnnData]):
-    """The shared base of the refs of selectors: `==`, `!=`, `hash`, and the null tests.
+class BaseRef(AdRef[Hashable, AnnData]):
+    """The base class of a ref with predicates: `==`, `!=`, `hash`, and the null tests.
 
+    `Ref` and the typed refs of a typed layer, such as `census2_sdk.acc`, subclass it.
     `==` and `!=` give a `Compare` node, whose truth value is anndata's ref equality
     (see the module docstring). `hash` ignores `ref_class`, as `==` does, so a ref
     hashes as the `anndata.acc.A` ref of the same column. A subclass that defines
-    `__eq__` sets `__hash__ = _BaseRef.__hash__`, because Python clears an inherited
+    `__eq__` sets `__hash__ = BaseRef.__hash__`, because Python clears an inherited
     `__hash__` in that case.
 
     For any other value, such as a list, `==` and `!=` give `NotImplemented`, and
-    Python compares by identity, as for an `AdRef`.
+    Python compares by identity, as for an `AdRef`. A subclass builds its own
+    comparison operators with `_comparison`, which has the same rule.
     """
 
     def __eq__(self, other: object) -> Compare:  # type: ignore[override]
-        return _or_not_implemented(_compare(self, Op.EQ, other))
+        return self._comparison(Op.EQ, other)
 
     def __ne__(self, other: object) -> Compare:  # type: ignore[override]
-        return _or_not_implemented(_compare(self, Op.NE, other))
+        return self._comparison(Op.NE, other)
+
+    def _comparison(self, op: Op, other: object) -> Compare:
+        """`Compare(self, op, other)` for a ref or a literal, or else `NotImplemented`."""
+        return _or_not_implemented(_compare(self, op, other))
 
     def __hash__(self) -> int:
         return hash((_plain(self), self.idx))
@@ -416,20 +426,39 @@ class StrNamespace:
         return StrMatch(self.ref, StrOp.CONTAINS, substring)
 
 
-class Ref(_BaseRef):
+class TruthOperators:
+    """`&`, `|`, and `~` on a ref of a boolean column: the ref is a predicate (`Truth`)."""
+
+    def __and__(self, other: SelectorLike) -> And:
+        return And(Truth(cast("AdRef[Any, Any]", self)), as_selector(other))
+
+    def __rand__(self, other: SelectorLike) -> And:
+        return And(as_selector(other), Truth(cast("AdRef[Any, Any]", self)))
+
+    def __or__(self, other: SelectorLike) -> Or:
+        return Or(Truth(cast("AdRef[Any, Any]", self)), as_selector(other))
+
+    def __ror__(self, other: SelectorLike) -> Or:
+        return Or(as_selector(other), Truth(cast("AdRef[Any, Any]", self)))
+
+    def __invert__(self) -> Not:
+        return ~Truth(cast("AdRef[Any, Any]", self))
+
+
+class Ref(TruthOperators, BaseRef):
     """A ref with every predicate. `analyze` checks the predicate against the column's kind."""
 
     def __lt__(self, other: Value | AdRef[Any, Any]) -> Compare:
-        return _or_not_implemented(_compare(self, Op.LT, other))
+        return self._comparison(Op.LT, other)
 
     def __le__(self, other: Value | AdRef[Any, Any]) -> Compare:
-        return _or_not_implemented(_compare(self, Op.LE, other))
+        return self._comparison(Op.LE, other)
 
     def __gt__(self, other: Value | AdRef[Any, Any]) -> Compare:
-        return _or_not_implemented(_compare(self, Op.GT, other))
+        return self._comparison(Op.GT, other)
 
     def __ge__(self, other: Value | AdRef[Any, Any]) -> Compare:
-        return _or_not_implemented(_compare(self, Op.GE, other))
+        return self._comparison(Op.GE, other)
 
     def is_in(self, values: Iterable[Value]) -> IsIn:
         """The value is one of `values`."""
@@ -448,21 +477,6 @@ class Ref(_BaseRef):
     def has_all(self, values: Iterable[str]) -> Members:
         """Each of `values` is a member of the multi-valued value."""
         return Members.of(self, "all", values)
-
-    def __and__(self, other: SelectorLike) -> And:
-        return And(Truth(self), _selector(other))
-
-    def __rand__(self, other: SelectorLike) -> And:
-        return And(_selector(other), Truth(self))
-
-    def __or__(self, other: SelectorLike) -> Or:
-        return Or(Truth(self), _selector(other))
-
-    def __ror__(self, other: SelectorLike) -> Or:
-        return Or(_selector(other), Truth(self))
-
-    def __invert__(self) -> Not:
-        return ~Truth(self)
 
     # Last in the class: the name `str` hides the builtin in the rest of the body.
     @property
@@ -598,7 +612,7 @@ def analyze(
             case _:
                 assert_never(node)
 
-    walk(_selector(selector))
+    walk(as_selector(selector))
     return Analysis(frozenset(columns), frozenset(text))
 
 
@@ -689,7 +703,7 @@ def compile(selector: SelectorLike, *, sep: str, catalog: bool = False) -> nw.Ex
             case _:
                 assert_never(node)
 
-    return expr(_selector(selector))
+    return expr(as_selector(selector))
 
 
 def evaluate(

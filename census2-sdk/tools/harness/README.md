@@ -126,11 +126,12 @@ The driver prints one line for each query:
 | `skip` | The catalog holds no store of the experiment's clamp sample |
 
 The adapter translates equality and membership clauses on the `obs` columns into an SDK
-selector, and adds the clamp as a `dataset_id` term. A `get_obs` query asks the SDK for the
+selector, and adds the clamp as a `dataset_id` term. A clause on a boolean column, such as
+`is_primary_data == True`, becomes the bare ref, or its negation for `False`. A `get_obs` query asks the SDK for the
 columns that the oracle runner asks Census 1 for. A `get_var` query has no clamp, as in the
 oracle runner. The adapter does not yet translate a numeric or `!=` clause, so such a query
 is unsupported. A column outside the store format, and a clause that the kind of its column
-does not take, such as `is_primary_data == True`, are also unsupported.
+does not take, such as `nnz == 'many'`, are also unsupported.
 
 A var filter is a conjunction of equality and membership clauses on the columns of `var`.
 The adapter gives its selector to `get_var`, and the SDK selects the genes. For a
