@@ -99,8 +99,13 @@ excludes a dataset with a known empty set (design 2.2).
 
 The store is also the home of the cell-level `obs` schema. `uns["cell_obs_schema"]` lists the name
 and type of each `obs` column of a dataset store, in column order. The types are the values of
-`census2_sdk.store_format.ColType`, the column types of the store format. The table is there for later
-SDK work.
+`census2_sdk.store_format.ColType`, the column types of the store format. The SDK reads the table for
+the `obs` columns of a result when the catalog excludes every store.
+
+The SDK reads `X`, `var`, and the schema from the organism store when one release holds every
+dataset of the organism. The totals in `var` and the rows of `X` describe the datasets of that
+release alone. When a catalog or a second release also holds a dataset of the organism, `get_var`
+and `get_presence_matrix` read the dataset stores. `var` then holds the reference columns only.
 
 The builder takes the schema from the anndata encoding of each column, which is in the store
 metadata, so the cell values stay unread. It compares each store's schema with the first store's,

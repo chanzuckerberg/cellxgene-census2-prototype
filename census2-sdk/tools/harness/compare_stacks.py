@@ -91,6 +91,9 @@ UNSUPPORTED_OWNERS: tuple[tuple[str, str], ...] = (
     (r"takes equality and membership only", "filter interface"),
 )
 
+# The `var` columns that the SDK reads from a release. Their rule in `EXPECTED` applies
+# to a run on a catalog only.
+GENE_TOTALS = r"^var\.(nnz|n_measured_obs)$"
 # The declared expected differences: (kind, where pattern, detail pattern, reason).
 EXPECTED: tuple[tuple[str, str, str, str], ...] = (
     (
@@ -107,9 +110,9 @@ EXPECTED: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "column-set",
-        r"^var\.(nnz|n_measured_obs)$",
+        GENE_TOTALS,
         r"^present on left only$",
-        "the release builder does not add the corpus aggregates yet",
+        "a catalog holds no corpus aggregates; the SDK reads them from a release",
     ),
 )
 # Census 1 asks scipy for a float64 sum, but scipy < 1.18 adds float32 counts in float32.
@@ -153,9 +156,17 @@ def _float32_rounding(census1: Arrays, sdk: Arrays, column: str) -> bool:
     return bool(ok)
 
 
-def expected(finding: Finding, census1: Arrays, sdk: Arrays) -> str | None:
-    """The reason that `finding` is an expected difference, or None."""
+def expected(
+    finding: Finding, census1: Arrays, sdk: Arrays, *, on_release: bool = False
+) -> str | None:
+    """The reason that `finding` is an expected difference, or None.
+
+    `on_release` says that the source of the run is a release manifest. The `var` of
+    the SDK then holds the gene totals, so their absence is a failure.
+    """
     for kind, where, detail, reason in EXPECTED:
+        if on_release and where == GENE_TOTALS:
+            continue
         if (
             finding.kind == kind
             and re.search(where, finding.where)
@@ -394,7 +405,10 @@ def run_one(
 
     row_columns = _row_columns(query, pins)
     record["findings"] = [
-        _finding_record(f, row_columns, expected(f, census1, sdk)) for f in findings
+        _finding_record(
+            f, row_columns, expected(f, census1, sdk, on_release=bool(census.releases))
+        )
+        for f in findings
     ]
     blocking = [f for f in record["findings"] if "expected" not in f]
     if blocking:
@@ -424,7 +438,9 @@ def summary(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("catalog", help="the catalog of the stores under test")
+    p.add_argument(
+        "catalog", help="the catalog or the release manifest of the stores under test"
+    )
     p.add_argument("--oracle", type=pathlib.Path, default=HERE / "oracle_snapshot")
     p.add_argument("--out", type=pathlib.Path, default=None)
     p.add_argument("--only", default="")

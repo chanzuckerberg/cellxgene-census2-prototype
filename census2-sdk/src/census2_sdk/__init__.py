@@ -117,6 +117,8 @@ class Census:
         self.releases: dict[str, str] = {}
         # The read of the cell count entries of each source, for `count_cells`.
         self._count_reads: list[Callable[[], pd.DataFrame]] = []
+        # The opened release of each source that is a manifest.
+        self._opened: dict[str, _release.Release] = {}
         frames = []
         for source in self.sources:
             content = _catalog.read(source)
@@ -131,7 +133,9 @@ class Census:
                 count_read = functools.partial(_catalog.load_counts, content)
             else:
                 raw = content.getvalue()
-                manifest, frame, count_read = _release.open_manifest(source, raw)
+                manifest, frame, opened = _release.open_manifest(source, raw)
+                count_read = opened.counts
+                self._opened[source] = opened
                 name = manifest["release"]
                 if name in self.releases:
                     raise SourceConflict(
@@ -162,10 +166,13 @@ class Census:
 
         When no cell matches, the result has zero rows. It has the `obs` columns,
         `var`, each layer of `layers`, and `uns["census2"]`. If the SDK opened
-        stores, `obs` has the columns that all of them hold. If the
-        catalog excluded every store, `obs` has the columns of the store format,
-        which `store_format.OBS_COLUMNS` lists. `var` then comes from a call to
-        `get_var`.
+        stores, `obs` has the columns that all of them hold.
+
+        If the catalog excluded every store, `var` comes from a call to `get_var`.
+        When one release holds every dataset of the organism, `obs` then has the
+        columns that the release records for its dataset stores. With other
+        sources, `obs` has the columns of the store format, which
+        `store_format.OBS_COLUMNS` lists.
 
         The sources must hold a store of the organism. If they hold none, the call
         raises ValueError, as `get_var` and `get_obs` do.
@@ -210,7 +217,7 @@ class Census:
         # version and one index, so the first store supplies the var columns. If
         # the catalog excluded every store, `get_var` supplies them.
         if records:
-            var = _read_var(records[0], bucket_clients)
+            var = self._var(organism, records[0], bucket_clients)
         else:
             var = self.get_var(organism)
         genes = var.index
@@ -260,7 +267,7 @@ class Census:
             no_counts = sp.csr_matrix((0, len(var)), dtype=np.float32)
             result = anndata.AnnData(
                 X=no_counts,
-                obs=_empty_obs(),
+                obs=_empty_obs(self._obs_schema(organism)),
                 var=var,
                 layers={name: no_counts.copy() for name in layers},
             )
@@ -295,7 +302,8 @@ class Census:
         `dataset_id`, and `observation_joinid`. A store without a named column
         raises ValueError. Without `column_names`, the result has the columns that
         all opened stores hold. If the catalog excluded every store, the columns
-        are those of the store format, and a name outside them raises ValueError.
+        are those of `get_anndata` for that case, and a name outside them raises
+        ValueError.
 
         `max_workers` has the same function as in `get_anndata`.
         """
@@ -317,7 +325,7 @@ class Census:
         if not parts:
             if not (self.catalog["organism"] == organism).any():
                 raise ValueError(f"the sources hold no store of {organism}")
-            return _empty_obs(column_names)
+            return _empty_obs(self._obs_schema(organism), column_names)
         # `anndata.concat` gives the frame the dtypes of the `get_anndata` result.
         result = cast("pd.DataFrame", anndata.concat(parts, join="inner").obs)
         if not result.index.is_unique:
@@ -332,6 +340,17 @@ class Census:
         reads the `var` of one store. The frame leaves out the `measured` column,
         which describes one dataset.
 
+        When one release holds every dataset of the organism, the frame also has
+        the columns `nnz` and `n_measured_obs`. `nnz` is the number of cells with a
+        nonzero count of the gene. `n_measured_obs` is the number of cells in the
+        datasets that measured the gene.
+
+        Both columns are totals over the datasets of the release, and the SDK reads
+        them from the organism store of the release. The organism store and the
+        dataset store must hold the same genes in the same order, and a difference
+        raises `SourceConflict`. When a catalog or a second release also holds a
+        dataset of the organism, the frame holds the reference columns only.
+
         Every catalog row of the organism must record the gene reference version
         that the SDK pins. Sources that hold no store of the organism raise
         ValueError.
@@ -341,7 +360,7 @@ class Census:
             raise ValueError(f"the sources hold no store of {organism}")
         _check_reference(rows, ORGANISMS[organism]["version"])
         row = cast("dict[str, Any]", rows.iloc[0].to_dict())
-        return _read_var(row, _catalog.clients([str(row["store_uri"])]))
+        return self._var(organism, row, _catalog.clients([str(row["store_uri"])]))
 
     def get_presence_matrix(
         self, organism: str, *, max_workers: int = 1
@@ -354,17 +373,26 @@ class Census:
         labels are the `feature_id`s. A value is True when the dataset measured
         the gene.
 
-        The call opens every store of the organism, and it reads only the
-        `measured` column of `var` from each. `get_var` supplies the genes, so the
-        first store opens one more time. `max_workers` is the largest number of
-        stores that the SDK reads at the same time.
+        When one release holds every dataset of the organism, the SDK reads the
+        matrix from the organism store of the release. The SDK then opens only the
+        organism store, and it ignores `max_workers`. The release builder compared
+        the gene identifiers of the dataset stores when it made the matrix.
 
-        The SDK applies the checks of `get_var`. It also checks that each store
-        holds one `measured` value for each gene of the reference. It does not
-        compare the gene identifiers of each store.
+        With other sources, the call opens every store of the organism, and it
+        reads only the `measured` column of `var` from each. `get_var` supplies the
+        genes, so the first store opens one more time. `max_workers` is the largest
+        number of stores that the SDK reads at the same time. The SDK checks that
+        each store holds one `measured` value for each gene of the reference. It
+        does not compare the gene identifiers of each store.
+
+        In both cases the SDK applies the reference check of `get_var`.
         """
-        genes = self.get_var(organism).index
         rows = _catalog.exclude(self.catalog, organism, None)
+        opened = self._release_of(organism)
+        if opened is not None:
+            _check_reference(rows, ORGANISMS[organism]["version"])
+            return opened.presence(organism).loc[list(rows["dataset_id"].astype(str))]
+        genes = self.get_var(organism).index
         uris = list(rows["store_uri"].astype(str))
         bucket_clients = _catalog.clients(uris)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -417,6 +445,46 @@ class Census:
             by_value = [_hit(v, column, wanted) for v in values]
             keep &= np.array(by_value + [False], dtype=bool)[codes]
         return int(rows["n_cells"].to_numpy()[keep].sum())
+
+    def _release_of(self, organism: str) -> _release.Release | None:
+        """The release that holds every dataset of `organism` among the sources.
+
+        The organism store of a release describes the datasets of that release only.
+        When a second source also holds a dataset of the organism, or when the one
+        source is a catalog, the function returns None.
+        """
+        sources = self.catalog.loc[self.catalog["organism"] == organism, "source"]
+        names = sources.unique()
+        return self._opened.get(str(names[0])) if len(names) == 1 else None
+
+    def _var(
+        self, organism: str, row: dict[str, Any], bucket_clients: _catalog.Clients
+    ) -> pd.DataFrame:
+        """The `var` of `organism`, from the store of `row` and from the release.
+
+        The store of `row` gives the columns of the gene reference. When one release
+        holds every dataset of the organism, its organism store gives the columns
+        `release.GENE_TOTALS`. The two stores must hold the same genes in the same
+        order.
+        """
+        var = _read_var(row, bucket_clients)
+        opened = self._release_of(organism)
+        if opened is None:
+            return var
+        totals = opened.gene_totals(organism)
+        if not np.array_equal(totals.index.astype(str), var.index.astype(str)):
+            raise SourceConflict(
+                f"{row['store_uri']}: the genes of var differ from the genes of the "
+                f"release {row['source']}, in identifier or in order"
+            )
+        for name in totals.columns:
+            var[name] = totals[name].to_numpy()
+        return var
+
+    def _obs_schema(self, organism: str) -> Sequence[tuple[str, ColType]]:
+        """The `obs` columns of a result of `organism` that opened no store."""
+        opened = self._release_of(organism)
+        return OBS_COLUMNS if opened is None else opened.cell_obs_schema(organism)
 
     def _cell_counts(self) -> pd.DataFrame:
         """The cell count entries of all sources."""
@@ -564,14 +632,16 @@ def _read_obs(
 _STRING = pd.StringDtype(na_value=np.nan)
 
 
-def _empty_obs(column_names: Sequence[str] | None = None) -> pd.DataFrame:
+def _empty_obs(
+    schema: Sequence[tuple[str, ColType]], column_names: Sequence[str] | None = None
+) -> pd.DataFrame:
     """The `obs` of a result without a cell, for a query that opened no store.
 
-    The columns and their types come from `store_format.OBS_COLUMNS`, and the dtypes
-    are those that a read of a store gives. `column_names` names the columns of the
-    frame, as in `_read_obs`.
+    The columns and their types come from `schema`, and the dtypes are those that a
+    read of a store gives. `column_names` names the columns of the frame, as in
+    `_read_obs`.
     """
-    types = dict(OBS_COLUMNS)
+    types = dict(schema)
     named = list(types) if column_names is None else list(dict.fromkeys(column_names))
     absent = sorted(set(named) - set(types))
     if absent:

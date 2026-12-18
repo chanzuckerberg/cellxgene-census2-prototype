@@ -32,16 +32,23 @@ Each organism store describes the datasets of that organism in three places:
 `uns[CELL_OBS_SCHEMA]` describes the cell-level `obs` of the dataset stores. It is a
 table with one row per `obs` column, in column order. The index is the column name, and
 `type` is the column type in the store format: `category`, `bool`, `string`, `int64`, or
-`float64`. The table is there for later SDK work, and the SDK does not read it today.
+`float64`. The SDK reads the table for the `obs` columns of a result when the catalog
+excludes every store.
 
-Each array in `obs`, `obsm`, and `uns` is a single chunk, so it is a single file. zarr
-writes that file only when the chunk contains something other than the fill value. The
+`X` is the presence matrix. It has one row per dataset and one column per gene, and a
+value is True when the dataset measured the gene. The index of `var` is the
+`feature_id`. `var` holds the columns `GENE_TOTALS`, which are totals over the datasets
+of the organism.
+
+Each array in `obs`, `obsm`, and `uns` is a single chunk, so it is a single file. The
 store has consolidated metadata, which means the root `zarr.json` describes every array.
 So the SDK reads the root `zarr.json` plus one file per array it needs, all at the same
-time.
+time. `census2_sdk.verified_store` makes these reads, and its docstring gives the
+mechanism and what it expects of a store.
 
-`open_manifest` reads `obs` and the value sets. The SDK reads the cell counts on the
-first call to `count_cells`. It leaves `X` and `var` unread.
+`open_manifest` reads `obs` and the value sets, and it returns a `Release`. The other
+parts are the cell counts, `var`, `X`, and the schema of the cell `obs`. The SDK reads
+each of them through the `Release` when a call needs it.
 
 The manifest is UTF-8 JSON, and `Manifest` declares its fields. `validate_manifest`
 checks them. The design record reserves the manifest format (design section 8), so these
@@ -53,22 +60,19 @@ which is the `dataset_version_id`. A content digest and a `writer_version` can j
 manifest when the stores or the catalog start to record them.
 """
 
-import functools
-import hashlib
 import json
 import pathlib
 import re
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, TypedDict, cast
+from typing import Any, NamedTuple, TypedDict, TypeVar, cast
 
 import numpy as np
 import pandas as pd
 import zarr
-import zarr.buffer.cpu
-import zarr.storage
 from anndata.io import read_elem
 
-from census2_sdk import catalog
+from census2_sdk import catalog, verified_store
+from census2_sdk.store_format import ColType
 
 # The format of the manifest. Raise it when a field changes meaning or goes away.
 # The SDK refuses a version that it does not know.
@@ -83,6 +87,9 @@ VALUE_SET_LABELS = "value_set_labels"
 CELL_COUNTS = catalog.COUNTS
 # The table in `uns` with the columns of the `obs` of the dataset stores.
 CELL_OBS_SCHEMA = "cell_obs_schema"
+# The columns of `var`. `nnz` is the number of cells with a nonzero count of the gene.
+# `n_measured_obs` is the number of cells of the datasets that measured the gene.
+GENE_TOTALS = ("nnz", "n_measured_obs")
 # The columns of the cell count matrix.
 COUNT_COLUMNS = ("dataset", *catalog.COUNTED, "is_primary_data", "n_cells")
 
@@ -217,64 +224,18 @@ def _strings(values: list[Any]) -> list[str | None]:
     return [None if value is None else str(value) for value in values]
 
 
-def _part_files(manifest: Manifest, organism: str, parts: Sequence[str]) -> list[str]:
-    """The files that hold the arrays under `parts` in the `organism` store.
-
-    The manifest lists every file of the store. The root `zarr.json` already describes
-    each array, so this function returns the chunk files and leaves the other
-    `zarr.json` files out.
-    """
-    prefixes = tuple(f"{store_name(organism)}/{part}/" for part in parts)
-    return [
-        name
-        for name in manifest["files"]
-        if name.startswith(prefixes) and not name.endswith("/zarr.json")
-    ]
-
-
 def _verified(
     source: str, directory: str, manifest: Manifest, names: Sequence[str]
 ) -> dict[str, bytes]:
-    """Read the files `names` of the release and verify each one.
-
-    A file passes when its SHA-256 equals the digest that the manifest lists for it.
-    """
+    """Read the files `names` of the release and verify each one against the manifest."""
     try:
-        contents = catalog.read_files(directory, names)
+        return verified_store.read_verified(directory, manifest["files"], names)
     except FileNotFoundError as e:
         raise ReleaseError(
             f"{source}: the release lacks a file that the manifest pins: {e}"
         ) from e
-    for name, content in contents.items():
-        digest = hashlib.sha256(content).hexdigest()
-        pinned = manifest["files"][name]
-        if digest != pinned:
-            raise ReleaseError(
-                f"{source}: {name} has the SHA-256 {digest}, "
-                f"and the manifest pins {pinned}"
-            )
-    return contents
-
-
-def _group(organism: str, root: bytes, files: Mapping[str, bytes]) -> zarr.Group:
-    """The `organism` store as a zarr group that reads the verified content from memory.
-
-    `root` is the content of the store's root `zarr.json`. `files` holds the content of
-    the other files that a read needs, keyed by their paths in the release. The store is
-    expected to have consolidated metadata, and zarr raises ValueError when it is
-    absent.
-    """
-    prefix = f"{store_name(organism)}/"
-    buffers: dict[str, zarr.buffer.cpu.Buffer] = {
-        name.removeprefix(prefix): zarr.buffer.cpu.Buffer.from_bytes(content)
-        for name, content in files.items()
-        if name.startswith(prefix)
-    }
-    buffers["zarr.json"] = zarr.buffer.cpu.Buffer.from_bytes(root)
-    store = zarr.storage.MemoryStore(cast("Any", buffers), read_only=True)
-    return zarr.open_group(
-        store, mode="r", use_consolidated=True, zarr_format=catalog.ZARR_FORMAT
-    )
+    except verified_store.ChangedFile as e:
+        raise ReleaseError(f"{source}: {e}") from e
 
 
 def _rows(group: zarr.Group) -> tuple[pd.DataFrame, list[str]]:
@@ -383,41 +344,167 @@ def _counts(
     return frame
 
 
-# What `open_manifest` keeps per organism so that the cell counts can be read later. It
-# keeps the content of the root `zarr.json`, the labels, and the `dataset_version_id` of
-# each dataset.
-_Kept = dict[str, tuple[bytes, list[str], np.ndarray]]
+class _Kept(NamedTuple):
+    """What `open_manifest` keeps of one organism store for the later reads."""
+
+    # The content of the root `zarr.json`.
+    root: bytes
+    # The labels of the value set matrix.
+    labels: list[str]
+    # The `dataset_version_id` and the `dataset_id` of each dataset, in `obs` order.
+    version_ids: np.ndarray
+    dataset_ids: np.ndarray
 
 
 def _read_counts(
-    source: str, directory: str, manifest: Manifest, kept: _Kept
+    source: str, directory: str, manifest: Manifest, kept: Mapping[str, _Kept]
 ) -> pd.DataFrame:
     """The cell count entries of the release, from the store of each organism."""
     part = (f"uns/{CELL_COUNTS}",)
     names = [
-        name for organism in kept for name in _part_files(manifest, organism, part)
+        name
+        for organism in kept
+        for name in verified_store.part_files(
+            manifest["files"], store_name(organism), part
+        )
     ]
     contents = _verified(source, directory, manifest, names)
     frames = []
-    for organism, (root, labels, version_ids) in kept.items():
+    for organism, store in kept.items():
         try:
-            group = _group(organism, root, contents)
-            frames.append(_counts(group, labels, version_ids))
+            group = verified_store.open_group(
+                store_name(organism), store.root, contents
+            )
+            frames.append(_counts(group, store.labels, store.version_ids))
         except ReleaseError as e:
             raise ReleaseError(f"{source}: {store_name(organism)}: {e}") from e
     return pd.concat(frames, ignore_index=True)
 
 
-def open_manifest(
-    source: str, raw: bytes
-) -> tuple[Manifest, pd.DataFrame, Callable[[], pd.DataFrame]]:
+def _gene_totals(group: zarr.Group) -> pd.DataFrame:
+    """The `var` of one organism store, with the columns `GENE_TOTALS` and the `feature_id` index."""
+    var = read_elem(group["var"])
+    if not isinstance(var, pd.DataFrame):
+        raise TypeError(f"var is {type(var).__name__}, and not an encoded dataframe")
+    dtypes = {name: str(dtype) for name, dtype in var.dtypes.items()}
+    if dtypes != dict.fromkeys(GENE_TOTALS, "int64"):
+        raise ValueError(
+            f"var has the columns {dtypes}, and the store format gives it the int64 "
+            f"columns {GENE_TOTALS}"
+        )
+    return var
+
+
+def _presence(group: zarr.Group, dataset_ids: np.ndarray) -> pd.DataFrame:
+    """The presence matrix of one organism store, with a row for each of `dataset_ids`."""
+    genes = _gene_totals(group).index
+    flags = np.asarray(read_elem(group["X"]))
+    if flags.dtype != np.bool_ or flags.shape != (len(dataset_ids), len(genes)):
+        raise ValueError(
+            f"X is {flags.dtype} of shape {flags.shape}, and the store holds "
+            f"{len(dataset_ids)} datasets and {len(genes)} genes"
+        )
+    return pd.DataFrame(flags, index=dataset_ids, columns=genes.rename(None))
+
+
+def _cell_obs_schema(group: zarr.Group) -> tuple[tuple[str, ColType], ...]:
+    """The columns of the `obs` of the dataset stores, in order, each with its type."""
+    table = read_elem(group[f"uns/{CELL_OBS_SCHEMA}"])
+    if not isinstance(table, pd.DataFrame) or list(table.columns) != ["type"]:
+        raise TypeError(
+            "the schema of the cell obs is not a table with one type column"
+        )
+    # `ColType` raises ValueError for a type outside the store format.
+    return tuple(
+        (str(name), ColType(str(kind))) for name, kind in table["type"].items()
+    )
+
+
+_T = TypeVar("_T")
+
+
+class Release:
+    """The reads that the SDK makes on a release after `open_manifest`.
+
+    Each read gets the files of one part of an organism store and verifies them
+    against the manifest. A file that is absent or changed raises `ReleaseError`, and
+    so does a part that does not have the form of the store format. The message names
+    the source and the store.
+    """
+
+    def __init__(
+        self, source: str, directory: str, manifest: Manifest, kept: Mapping[str, _Kept]
+    ) -> None:
+        self._source = source
+        self._directory = directory
+        self._manifest = manifest
+        self._kept = kept
+        self._totals: dict[str, pd.DataFrame] = {}
+
+    def counts(self) -> pd.DataFrame:
+        """The cell count entries of the release, as `catalog.load_counts` returns them."""
+        return _read_counts(self._source, self._directory, self._manifest, self._kept)
+
+    def _read(
+        self, organism: str, parts: Sequence[str], read: Callable[[zarr.Group], _T]
+    ) -> _T:
+        """Apply `read` to the `organism` store, with the verified files of `parts`."""
+        names = verified_store.part_files(
+            self._manifest["files"], store_name(organism), parts
+        )
+        contents = _verified(self._source, self._directory, self._manifest, names)
+        try:
+            return read(
+                verified_store.open_group(
+                    store_name(organism), self._kept[organism].root, contents
+                )
+            )
+        except (KeyError, ValueError, TypeError, OSError) as e:
+            # zarr and anndata raise these errors for content that is not a store.
+            raise ReleaseError(
+                f"{self._source}: {store_name(organism)} does not hold {parts} in "
+                f"the form of the store format: {e!r}"
+            ) from e
+
+    def gene_totals(self, organism: str) -> pd.DataFrame:
+        """The gene totals of `organism` over the datasets of the release.
+
+        The frame is indexed by `feature_id`, in the gene order of the dataset stores,
+        and it has the columns `GENE_TOTALS`. The release keeps the frame after the
+        first read, and each call returns a copy.
+        """
+        if organism not in self._totals:
+            self._totals[organism] = self._read(organism, ("var",), _gene_totals)
+        return self._totals[organism].copy()
+
+    def presence(self, organism: str) -> pd.DataFrame:
+        """The genes that each dataset of `organism` measured, as a boolean frame.
+
+        The frame has one row per dataset, in the order of the catalog of the release,
+        and the index is the `dataset_id`. It has one column per gene, in the order of
+        `gene_totals`, and the column labels are the `feature_id`s.
+        """
+        dataset_ids = self._kept[organism].dataset_ids
+        return self._read(
+            organism, ("X", "var"), lambda group: _presence(group, dataset_ids)
+        )
+
+    def cell_obs_schema(self, organism: str) -> tuple[tuple[str, ColType], ...]:
+        """The `obs` columns of the dataset stores of `organism`, each with its type.
+
+        The columns are in the order of the stores, in the form of
+        `store_format.OBS_COLUMNS`.
+        """
+        return self._read(organism, (f"uns/{CELL_OBS_SCHEMA}",), _cell_obs_schema)
+
+
+def open_manifest(source: str, raw: bytes) -> tuple[Manifest, pd.DataFrame, Release]:
     """Open the release that the manifest in `raw` describes.
 
-    Return three things: the manifest, the catalog of the release as a frame, and a
-    function that reads the cell counts. `raw` is the content of `source`. The frame has
-    the form that `catalog.load` returns, and the function returns the form of
-    `catalog.load_counts`. Both come from the organism stores in the directory of
-    `source`.
+    Return three things: the manifest, the catalog of the release as a frame, and the
+    `Release` that makes the later reads. `raw` is the content of `source`. The frame
+    has the form that `catalog.load` returns, and it comes from the organism stores in
+    the directory of `source`.
 
     The function expects a consistent release:
 
@@ -449,14 +536,19 @@ def open_manifest(
     directory = _directory(source)
     names = list(roots.values())
     for organism in versions:
-        names += _part_files(manifest, organism, _ROW_PARTS)
+        names += verified_store.part_files(
+            manifest["files"], store_name(organism), _ROW_PARTS
+        )
     contents = _verified(source, directory, manifest, names)
 
     frames = []
-    kept: _Kept = {}
+    kept: dict[str, _Kept] = {}
     for organism, root in roots.items():
         try:
-            rows, labels = _rows(_group(organism, contents[root], contents))
+            group = verified_store.open_group(
+                store_name(organism), contents[root], contents
+            )
+            rows, labels = _rows(group)
             version_ids = rows["dataset_version_id"].astype(str).to_numpy()
             if set(rows["organism"].astype(str)) != {organism}:
                 raise ValueError(f"a row records another organism than {organism}")
@@ -467,7 +559,8 @@ def open_manifest(
                 f"of {organism}: {e!r}"
             ) from e
         frames.append(rows)
-        kept[organism] = (contents[root], labels, version_ids)
+        dataset_ids = rows["dataset_id"].astype(str).to_numpy()
+        kept[organism] = _Kept(contents[root], labels, version_ids, dataset_ids)
     frame = pd.concat(frames, ignore_index=True)
 
     stored = sorted(str(v) for v in frame["dataset_version_id"])
@@ -491,5 +584,4 @@ def open_manifest(
             f"{source}: the rows of the release record the gene reference versions "
             f"{listing}, and the manifest gives {versions}"
         )
-    count_read = functools.partial(_read_counts, source, directory, manifest, kept)
-    return manifest, frame, count_read
+    return manifest, frame, Release(source, directory, manifest, kept)

@@ -11,6 +11,7 @@ parts and leave its `build` to the builder tests. The tests of the release build
 import hashlib
 import json
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,6 +28,7 @@ from test_sdk import (
     REFERENCE_IDS,
     STORES,
     X,
+    kinds,
     make_store,
     one_store_catalog,
     query,
@@ -65,17 +67,23 @@ def live(tmp_path: Path) -> dict[str, Path]:
 
 
 def write_stores(
-    directory: Path, frame: pd.DataFrame, counts: pd.DataFrame | None
+    directory: Path,
+    frame: pd.DataFrame,
+    counts: pd.DataFrame | None,
+    drop: Sequence[str] = (),
 ) -> dict[str, str]:
-    """Write one store per organism of `frame`, with the catalog parts only.
+    """Write one store per organism of `frame`, with the functions of the release builder.
 
-    Return the SHA-256 of each file, in the form that the manifest lists them.
+    `drop` names the columns that the `obs` of each store leaves out. Return the
+    SHA-256 of each file, in the form that the manifest lists them.
     """
     files: dict[str, str] = {}
+    clients = catalog.clients(frame["store_uri"].astype(str))
     for organism, rows in frame.groupby("organism", sort=True):
-        obs, sets, uns = build_release.catalog_parts(rows, counts)
-        store = anndata.AnnData(obs=obs, uns=uns)
-        store.obsm[release.VALUE_SETS] = sets
+        uris = [str(uri) for uri in rows["store_uri"]]
+        parts = build_release.organism_stores(str(organism), uris, clients)
+        store = build_release.organism_store(str(organism), rows, counts, *parts)
+        store.obs = cast("pd.DataFrame", store.obs).drop(columns=list(drop))
         name = release.store_name(str(organism))
         files |= build_release._write_store(directory, name, store)
     return files
@@ -244,8 +252,8 @@ def test_a_pinned_store_that_holds_no_catalog_rows_is_refused(
     """The manifest lists the right digest for every file, and the content itself is wrong."""
     directory = live["catalog"].parent / "releases" / NAME
     frame = catalog.load(live["catalog"])
-    rows = frame.drop(columns="dataset_version_id") if fault == "no column" else frame
-    files = write_stores(directory, rows, None)
+    drop = ["dataset_version_id"] if fault == "no column" else []
+    files = write_stores(directory, frame, None, drop)
     store = directory / release.store_name("homo_sapiens")
     root = json.loads((store / "zarr.json").read_text())
     content = {
@@ -375,13 +383,231 @@ def test_a_missing_store_fails_the_query(live: dict[str, Path]) -> None:
     # `open_census` opens no store.
     census = census2_sdk.open_census([manifest])
     assert census.count_cells("homo_sapiens") == 75
-    for call in (census.get_anndata, census.get_obs, census.get_presence_matrix):
+    for call in (census.get_anndata, census.get_obs):
         with pytest.raises(FileNotFoundError) as error:
             call("homo_sapiens")
         for part in (str(store), "ds-b", str(manifest)):
             assert part in str(error.value)
     # A query that excludes the dataset does not open its store.
     assert query(census, {"dataset_id": "ds-a"}).n_obs == 30
+    # The presence matrix comes from the release, which opens no dataset store.
+    assert list(census.get_presence_matrix("homo_sapiens").index) == list(STORES)
+
+
+# --- the reads of var, of the presence matrix, and of the cell obs schema ---------
+
+
+def test_a_release_gives_the_gene_totals_in_var(live: dict[str, Path]) -> None:
+    pinned = census2_sdk.open_census([built(live) / release.MANIFEST_NAME])
+    current = census2_sdk.open_census([live["catalog"]])
+
+    var = pinned.get_var("homo_sapiens")
+    totals = list(release.GENE_TOTALS)
+    pd.testing.assert_frame_equal(
+        var.drop(columns=totals), current.get_var("homo_sapiens")
+    )
+    store = organism_store(built_directory(live), "homo_sapiens")
+    assert list(var.columns[-2:]) == totals
+    for name in totals:
+        assert var[name].dtype == np.int64
+        assert list(var[name]) == list(store.var[name])
+    assert var["nnz"].sum() > 0
+    # The `var` of a result is the `var` of `get_var`, with and without a cell.
+    for obs_filter in ({"tissue": "lung"}, {"tissue": "no such tissue"}):
+        result = pinned.get_anndata("homo_sapiens", obs_filter)
+        pd.testing.assert_frame_equal(cast("pd.DataFrame", result.var), var)
+    # A result with selected genes holds the totals of these genes.
+    picked = REFERENCE_IDS[3:8:2]
+    result = pinned.get_anndata("homo_sapiens", {"tissue": "lung"}, var_ids=picked)
+    pd.testing.assert_frame_equal(cast("pd.DataFrame", result.var), var.loc[picked])
+
+
+def test_the_presence_matrix_of_a_release_opens_no_dataset_store(
+    live: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = built(live) / release.MANIFEST_NAME
+    want = census2_sdk.open_census([live["catalog"]]).get_presence_matrix(
+        "homo_sapiens"
+    )
+    census = census2_sdk.open_census([manifest])
+    read: list[str] = []
+    read_files = catalog.read_files
+
+    def counted(directory: str, names: Any) -> dict[str, bytes]:
+        read.extend(names)
+        return read_files(directory, names)
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the presence matrix of a release opens no dataset store")
+
+    monkeypatch.setattr(catalog, "read_files", counted)
+    monkeypatch.setattr(census2_sdk, "open_store", refuse)
+    presence = census.get_presence_matrix("homo_sapiens")
+    pd.testing.assert_frame_equal(presence, want)
+    store = release.store_name("homo_sapiens")
+    assert {name.removeprefix(f"{store}/").split("/")[0] for name in read} == {
+        "X",
+        "var",
+    }
+
+
+def test_a_changed_file_of_the_presence_matrix_fails_the_read(
+    live: dict[str, Path],
+) -> None:
+    manifest = built(live) / release.MANIFEST_NAME
+    files = json.loads(manifest.read_text())["files"]
+    store = release.store_name("homo_sapiens")
+    chunk = next(n for n in files if n.startswith(f"{store}/X/c/"))
+    (manifest.parent / chunk).write_bytes(b"other")
+    census = census2_sdk.open_census([manifest])
+    with pytest.raises(release.ReleaseError, match="SHA-256") as error:
+        census.get_presence_matrix("homo_sapiens")
+    assert str(manifest) in str(error.value)
+    # `var` is another part of the store, and its files are whole.
+    assert len(census.get_var("homo_sapiens")) == len(REFERENCE_IDS)
+
+
+def test_a_release_without_the_gene_totals_fails_get_var(
+    live: dict[str, Path],
+) -> None:
+    """The organism store holds a `var` with another column than the two totals."""
+    directory = built(live)
+    name = release.store_name("homo_sapiens")
+    store = organism_store(directory, "homo_sapiens")
+    store.var = cast("pd.DataFrame", store.var).rename(columns={"nnz": "other"})
+    shutil.rmtree(directory / name)
+    files = build_release._write_store(directory, name, store)
+    manifest = directory / release.MANIFEST_NAME
+    pinned = json.loads(manifest.read_text()) | {"files": files}
+    manifest.write_text(json.dumps(pinned))
+    census = census2_sdk.open_census([manifest])
+    with pytest.raises(release.ReleaseError, match="n_measured_obs") as error:
+        census.get_var("homo_sapiens")
+    assert str(manifest) in str(error.value)
+    assert name in str(error.value)
+
+
+def test_a_dataset_store_with_other_genes_than_the_release_is_refused(
+    live: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    census = census2_sdk.open_census([built(live) / release.MANIFEST_NAME])
+    read_var = census2_sdk._read_var
+    monkeypatch.setattr(
+        census2_sdk, "_read_var", lambda row, clients: read_var(row, clients)[::-1]
+    )
+    with pytest.raises(census2_sdk.SourceConflict, match="genes of var differ"):
+        census.get_var("homo_sapiens")
+
+
+def test_a_release_and_a_catalog_read_the_dataset_stores(
+    live: dict[str, Path], tmp_path: Path
+) -> None:
+    """The totals of a release count only its own datasets, so `var` leaves them out."""
+    lab = tmp_path / "lab"
+    lab.mkdir()
+    adata = make_store("ds-lab", 8, REFERENCE_IDS[:6], ["lung"], ["normal"], 21)
+    census = census2_sdk.open_census(
+        [built(live) / release.MANIFEST_NAME, one_store_catalog(lab, adata, "ds-lab")]
+    )
+    current = census2_sdk.open_census([live["catalog"]])
+    pd.testing.assert_frame_equal(
+        census.get_var("homo_sapiens"), current.get_var("homo_sapiens")
+    )
+    presence = census.get_presence_matrix("homo_sapiens")
+    assert list(presence.index) == [*STORES, "ds-lab"]
+    pd.testing.assert_frame_equal(
+        presence.iloc[:3], current.get_presence_matrix("homo_sapiens")
+    )
+
+
+def test_a_missing_store_fails_the_presence_matrix_of_a_release_and_a_catalog(
+    live: dict[str, Path], tmp_path: Path
+) -> None:
+    lab = tmp_path / "lab"
+    lab.mkdir()
+    adata = make_store("ds-lab", 8, REFERENCE_IDS[:6], ["lung"], ["normal"], 21)
+    manifest = built(live) / release.MANIFEST_NAME
+    census = census2_sdk.open_census(
+        [manifest, one_store_catalog(lab, adata, "ds-lab")]
+    )
+    store = live["prefix"] / "v-ds-b.zarr"
+    shutil.rmtree(store)
+    with pytest.raises(FileNotFoundError) as error:
+        census.get_presence_matrix("homo_sapiens")
+    for part in (str(store), "ds-b", str(manifest)):
+        assert part in str(error.value)
+
+
+def test_an_empty_result_of_a_release_has_the_obs_columns_of_the_release(
+    live: dict[str, Path],
+) -> None:
+    """The fixture stores hold six `obs` columns, and the store format lists more."""
+    census = census2_sdk.open_census([built(live) / release.MANIFEST_NAME])
+    nothing = {"tissue": "no such tissue"}
+    columns = [
+        "dataset_id",
+        "tissue",
+        "disease",
+        "assay_ontology_term_id",
+        "is_primary_data",
+        "observation_joinid",
+    ]
+    obs = census.get_obs("homo_sapiens", nothing)
+    assert list(obs.columns) == columns
+    assert len(obs) == 0
+    result = census.get_anndata("homo_sapiens", nothing)
+    assert result.uns["census2"]["stores_opened"] == 0
+    pd.testing.assert_frame_equal(cast("pd.DataFrame", result.obs), obs)
+    # The types are those of a read that opens the stores and keeps no cell. No store
+    # holds `tissue_general`, so the catalog keeps the three stores for this filter.
+    kept = {"tissue_general": "lung"}
+    opened = census.get_anndata("homo_sapiens", kept)
+    assert opened.uns["census2"]["stores_opened"] == 3
+    assert opened.n_obs == 0
+    # The fixture stores hold the strings of `observation_joinid` with another null
+    # than the stores of the writer, so the comparison leaves that column out.
+    assert [k for k in kinds(opened.obs) if k[0] != "observation_joinid"] == [
+        k for k in kinds(obs) if k[0] != "observation_joinid"
+    ]
+    assert list(cast("pd.DataFrame", opened.obs).columns) == columns
+    picked = census.get_obs("homo_sapiens", nothing, column_names=["disease"])
+    assert list(picked.columns) == ["disease"]
+    with pytest.raises(ValueError, match="no column"):
+        census.get_obs("homo_sapiens", nothing, column_names=["cell_type"])
+    # Only a release records the schema, so a catalog gives the store format's columns.
+    current = census2_sdk.open_census([live["catalog"]])
+    assert len(current.get_obs("homo_sapiens", nothing).columns) > len(columns)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda table: table.rename(columns={"type": "other"}), "one type column"),
+        (lambda table: table.assign(extra="x"), "one type column"),
+        (lambda table: table.assign(type="complex128"), "complex128"),
+    ],
+    ids=["no type column", "a second column", "a type outside the store format"],
+)
+def test_a_release_with_a_wrong_obs_schema_fails_an_empty_result(
+    live: dict[str, Path], change: Any, message: str
+) -> None:
+    """The manifest lists the right digest for every file, and the schema table is wrong."""
+    directory = built(live)
+    name = release.store_name("homo_sapiens")
+    store = organism_store(directory, "homo_sapiens")
+    store.uns[release.CELL_OBS_SCHEMA] = change(store.uns[release.CELL_OBS_SCHEMA])
+    shutil.rmtree(directory / name)
+    files = build_release._write_store(directory, name, store)
+    manifest = directory / release.MANIFEST_NAME
+    pinned = json.loads(manifest.read_text()) | {"files": files}
+    manifest.write_text(json.dumps(pinned))
+    census = census2_sdk.open_census([manifest])
+    nothing = {"tissue": "no such tissue"}
+    for call in (census.get_obs, census.get_anndata):
+        with pytest.raises(release.ReleaseError, match=message) as error:
+            call("homo_sapiens", nothing)
+        assert str(manifest) in str(error.value)
+        assert name in str(error.value)
 
 
 # --- the release builder -------------------------------------------------------
@@ -393,11 +619,15 @@ def add_store(live: dict[str, Path], adata: anndata.AnnData, dataset_id: str) ->
     build_catalog.build(str(live["prefix"]), live["catalog"])
 
 
+def built_directory(live: dict[str, Path]) -> Path:
+    """The directory of the release `NAME` of the live catalog."""
+    return live["catalog"].parent / "releases" / NAME
+
+
 def built(live: dict[str, Path]) -> Path:
     """Build the release `NAME` of the live catalog. Return its directory."""
-    releases = live["catalog"].parent / "releases"
-    build_release.build(live["catalog"], releases, NAME)
-    return releases / NAME
+    build_release.build(live["catalog"], built_directory(live).parent, NAME)
+    return built_directory(live)
 
 
 def test_the_release_holds_the_stores_and_the_manifest(live: dict[str, Path]) -> None:
