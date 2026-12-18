@@ -166,12 +166,13 @@ class Census:
 
         When no cell matches, the result has zero rows. It has the `obs` columns,
         `var`, each layer of `layers`, and `uns["census2"]`. If the SDK opened
-        stores, `obs` has the columns that all of them hold. If the catalog
-        excluded every store, `obs` has the columns that the release records for
-        its dataset stores. That applies when one release holds every dataset of
-        the organism. With other sources, `obs` has the columns of the store
-        format, which `store_format.OBS_COLUMNS` lists. `var` then comes from a
-        call to `get_var`.
+        stores, `obs` has the columns that all of them hold.
+
+        If the catalog excluded every store, `var` comes from a call to `get_var`.
+        When one release holds every dataset of the organism, `obs` then has the
+        columns that the release records for its dataset stores. With other
+        sources, `obs` has the columns of the store format, which
+        `store_format.OBS_COLUMNS` lists.
 
         The sources must hold a store of the organism. If they hold none, the call
         raises ValueError, as `get_var` and `get_obs` do.
@@ -340,14 +341,15 @@ class Census:
         which describes one dataset.
 
         When one release holds every dataset of the organism, the frame also has
-        the columns `nnz` and `n_measured_obs`. They are totals over the datasets
-        of the release, and the SDK reads them from the organism store of the
-        release. `nnz` is the number of cells with a nonzero count of the gene.
-        `n_measured_obs` is the number of cells of the datasets that measured the
-        gene. The organism store and the dataset store must hold the same genes in
-        the same order, and a difference raises `SourceConflict`. When a catalog or
-        a second release also holds a dataset of the organism, the frame holds the
-        reference columns only.
+        the columns `nnz` and `n_measured_obs`. `nnz` is the number of cells with a
+        nonzero count of the gene. `n_measured_obs` is the number of cells in the
+        datasets that measured the gene.
+
+        Both columns are totals over the datasets of the release, and the SDK reads
+        them from the organism store of the release. The organism store and the
+        dataset store must hold the same genes in the same order, and a difference
+        raises `SourceConflict`. When a catalog or a second release also holds a
+        dataset of the organism, the frame holds the reference columns only.
 
         Every catalog row of the organism must record the gene reference version
         that the SDK pins. Sources that hold no store of the organism raise
@@ -372,9 +374,9 @@ class Census:
         the gene.
 
         When one release holds every dataset of the organism, the SDK reads the
-        matrix from the organism store of the release. That read opens no dataset
-        store, and `max_workers` has no effect. The release builder compared the
-        gene identifiers of the dataset stores when it made the matrix.
+        matrix from the organism store of the release. The SDK then opens only the
+        organism store, and it ignores `max_workers`. The release builder compared
+        the gene identifiers of the dataset stores when it made the matrix.
 
         With other sources, the call opens every store of the organism, and it
         reads only the `measured` column of `var` from each. `get_var` supplies the
@@ -480,12 +482,7 @@ class Census:
         return var
 
     def _obs_schema(self, organism: str) -> Sequence[tuple[str, ColType]]:
-        """The `obs` columns of a result of `organism` that opened no store.
-
-        When one release holds every dataset of the organism, the columns are those
-        that the release records for its dataset stores. Otherwise they are the
-        columns of the store format, `store_format.OBS_COLUMNS`.
-        """
+        """The `obs` columns of a result of `organism` that opened no store."""
         opened = self._release_of(organism)
         return OBS_COLUMNS if opened is None else opened.cell_obs_schema(organism)
 

@@ -32,11 +32,13 @@ Each organism store describes the datasets of that organism in three places:
 `uns[CELL_OBS_SCHEMA]` describes the cell-level `obs` of the dataset stores. It is a
 table with one row per `obs` column, in column order. The index is the column name, and
 `type` is the column type in the store format: `category`, `bool`, `string`, `int64`, or
-`float64`. The SDK reads the table for a result without a cell.
+`float64`. The SDK reads the table for the `obs` columns of a result when the catalog
+excludes every store.
 
-`X` is the presence matrix: one row per dataset, one column per gene, and True where
-the dataset measured the gene. `var` is indexed by `feature_id` and holds the columns
-`GENE_TOTALS`, which are totals over the datasets of the organism.
+`X` is the presence matrix. It has one row per dataset and one column per gene, and a
+value is True when the dataset measured the gene. The index of `var` is the
+`feature_id`. `var` holds the columns `GENE_TOTALS`, which are totals over the datasets
+of the organism.
 
 Each array in `obs`, `obsm`, and `uns` is a single chunk, so it is a single file. The
 store has consolidated metadata, which means the root `zarr.json` describes every array.
@@ -44,9 +46,9 @@ So the SDK reads the root `zarr.json` plus one file per array it needs, all at t
 time. `census2_sdk.verified_store` makes these reads, and its docstring gives the
 mechanism and what it expects of a store.
 
-`open_manifest` reads `obs` and the value sets, and it returns a `Release`. The SDK
-reads each other part through the `Release`, when a call needs it: the cell counts,
-`var`, `X`, and the schema of the cell `obs`.
+`open_manifest` reads `obs` and the value sets, and it returns a `Release`. The other
+parts are the cell counts, `var`, `X`, and the schema of the cell `obs`. The SDK reads
+each of them through the `Release` when a call needs it.
 
 The manifest is UTF-8 JSON, and `Manifest` declares its fields. `validate_manifest`
 checks them. The design record reserves the manifest format (design section 8), so these
@@ -380,7 +382,7 @@ def _read_counts(
 
 
 def _gene_totals(group: zarr.Group) -> pd.DataFrame:
-    """The `var` of one organism store: the columns `GENE_TOTALS`, indexed by `feature_id`."""
+    """The `var` of one organism store, with the columns `GENE_TOTALS` and the `feature_id` index."""
     var = read_elem(group["var"])
     if not isinstance(var, pd.DataFrame):
         raise TypeError(f"var is {type(var).__name__}, and not an encoded dataframe")
@@ -422,7 +424,7 @@ _T = TypeVar("_T")
 
 
 class Release:
-    """An opened release: the reads that the SDK makes after `open_manifest`.
+    """The reads that the SDK makes on a release after `open_manifest`.
 
     Each read gets the files of one part of an organism store and verifies them
     against the manifest. A file that is absent or changed raises `ReleaseError`, and
@@ -465,7 +467,7 @@ class Release:
             ) from e
 
     def gene_totals(self, organism: str) -> pd.DataFrame:
-        """The totals of each gene of `organism` over the datasets of the release.
+        """The gene totals of `organism` over the datasets of the release.
 
         The frame is indexed by `feature_id`, in the gene order of the dataset stores,
         and it has the columns `GENE_TOTALS`. The release keeps the frame after the

@@ -162,9 +162,9 @@ the number of selected genes.
 When no cell matches, `get_anndata` returns an AnnData with zero rows, as Census 1 does. The result
 has the `obs` columns with their types, the `var` above, each layer of `layers`, and
 `uns["census2"]`. If the catalog excluded every store, the SDK opens no store for cells, and the
-count of stores opened is 0. The `obs` columns then come from the release, which records the columns
-of its dataset stores. That applies when one release holds every dataset of the organism. With other
-sources, the columns come from the store format (`OBS_COLUMNS` of `census2_sdk.store_format`).
+count of stores opened is 0. When one release holds every dataset of the organism, the `obs` columns
+come from the release, which records the columns of its dataset stores. With other sources, the
+columns come from the store format (`OBS_COLUMNS` of `census2_sdk.store_format`).
 
 The sources must hold a store of the organism. If they hold none, `get_anndata` and `get_obs` raise
 `ValueError`, as `get_var` does. `count_cells` returns 0 for that organism.
@@ -242,10 +242,14 @@ stays the same when the live catalog changes later.
 manifest. Each release is expected once among the sources, and a release that appears twice raises
 `SourceConflict`.
 
-The SDK reads only the files that hold the catalog, all at the same time. It verifies the SHA-256 of
-each one against the manifest. These are the root `zarr.json` of each organism store and one file
-per array of `obs`, the value sets, and the labels. It reads the cell count file on the first call
-to `count_cells`. `X` and `var` stay unread.
+When `open_census` opens a release, the SDK reads only the files that hold the catalog, all at the
+same time. It verifies the SHA-256 of each one against the manifest. These are the root `zarr.json`
+of each organism store and one file per array of `obs`, the value sets, and the labels. It reads the
+cell count file on the first call to `count_cells`.
+
+When one release holds every dataset of an organism, three calls also read the organism store.
+`get_presence_matrix` reads `X` and `var`. `get_var` and `get_anndata` read `var` for the gene
+totals. With other sources, these three calls read the dataset stores, and `var` has no gene totals.
 
 `census2_sdk.verified_store` makes these reads. Its docstring compares the verified read with a
 direct read of the store through anndata. It also states what the read expects of a store.

@@ -72,7 +72,7 @@ def write_stores(
     counts: pd.DataFrame | None,
     drop: Sequence[str] = (),
 ) -> dict[str, str]:
-    """Write one store per organism of `frame`, with the functions of the builder.
+    """Write one store per organism of `frame`, with the functions of the release builder.
 
     `drop` names the columns that the `obs` of each store leaves out. Return the
     SHA-256 of each file, in the form that the manifest lists them.
@@ -520,6 +520,24 @@ def test_a_release_and_a_catalog_read_the_dataset_stores(
     )
 
 
+def test_a_missing_store_fails_the_presence_matrix_of_a_release_and_a_catalog(
+    live: dict[str, Path], tmp_path: Path
+) -> None:
+    lab = tmp_path / "lab"
+    lab.mkdir()
+    adata = make_store("ds-lab", 8, REFERENCE_IDS[:6], ["lung"], ["normal"], 21)
+    manifest = built(live) / release.MANIFEST_NAME
+    census = census2_sdk.open_census(
+        [manifest, one_store_catalog(lab, adata, "ds-lab")]
+    )
+    store = live["prefix"] / "v-ds-b.zarr"
+    shutil.rmtree(store)
+    with pytest.raises(FileNotFoundError) as error:
+        census.get_presence_matrix("homo_sapiens")
+    for part in (str(store), "ds-b", str(manifest)):
+        assert part in str(error.value)
+
+
 def test_an_empty_result_of_a_release_has_the_obs_columns_of_the_release(
     live: dict[str, Path],
 ) -> None:
@@ -556,7 +574,7 @@ def test_an_empty_result_of_a_release_has_the_obs_columns_of_the_release(
     assert list(picked.columns) == ["disease"]
     with pytest.raises(ValueError, match="no column"):
         census.get_obs("homo_sapiens", nothing, column_names=["cell_type"])
-    # A catalog records no schema, so its empty result has the store format's columns.
+    # Only a release records the schema, so a catalog gives the store format's columns.
     current = census2_sdk.open_census([live["catalog"]])
     assert len(current.get_obs("homo_sapiens", nothing).columns) > len(columns)
 
