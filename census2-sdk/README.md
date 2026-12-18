@@ -323,6 +323,14 @@ comparator, and the oracle runner that records Census 1's answers.
 `tools/harness/README.md` has the pins and the steps. `tools/harness/sdk_adapter.py` is the
 SDK's adapter to the harness.
 
+## Benchmark of the `obs` read
+
+`tools/obs_read_bench/` holds the scripts that time the read of `obs` from many stores. They
+compare a thread pool with the async read of the draft pull request
+[scverse/anndata#2748](https://github.com/scverse/anndata/pull/2748). They also compare `get_obs`
+with a read into preallocated arrays. `tools/obs_read_bench/README.md` has the environment and the
+commands.
+
 ## Develop
 
 ```bash
