@@ -1,9 +1,9 @@
 # Benchmark scripts for the read of `obs` from many AnnData-Zarr stores
 
 These scripts time the read of all `obs` columns from many AnnData-Zarr stores on S3. They compare a
-thread pool with `anndata.experimental.read_elem_async`, the draft of
-[scverse/anndata#2748](https://github.com/scverse/anndata/pull/2748). They are the source of the
-figures in that pull request and in
+thread pool with `anndata.experimental.read_elem_async`, which the draft pull request
+[scverse/anndata#2748](https://github.com/scverse/anndata/pull/2748) adds. They are the source of
+the figures in that pull request and in
 [issue #68](https://github.com/chanzuckerberg/cellxgene-census2-prototype/issues/68).
 
 A second script, `direct_obs.py`, times a read of `obs` into one dataframe without `anndata.concat`.
@@ -55,9 +55,10 @@ file from a Census 2 catalog, which has the `store_uri` and the `dataset_id` of 
 .venv/bin/python make_listed.py CATALOG.parquet 8                  # the 8 datasets with the fewest cells
 ```
 
-The command also writes `listed.json`, which only the `sdk` set uses. It holds the category list of
-each `obs` column that the catalog records for a dataset. `run.py` reads the file from the
-directory of the store list.
+The command writes the store list to `stores.txt` in the current directory. It also writes
+`listed.json` there, which only the `sdk` set uses. `listed.json` holds the category list of each
+`obs` column that the catalog records for a dataset. `run.py` reads `listed.json` from the directory
+of the store list.
 
 ## Commands
 
@@ -66,8 +67,9 @@ directory of the store list.
 .venv/bin/python run.py 5 time SET stores.txt    # five timed repetitions
 ```
 
-`SET` is one of `all`, `cols`, `nostrings`, and `sdk`. The rows go to `results/SET-check.jsonl` and
-`results/SET-runs.jsonl`. Arms that read the same columns give the same digest.
+`SET` is one of `all`, `cols`, `nostrings`, and `sdk`. `run.py` appends one JSON line for each run
+to `results/SET-check.jsonl` or `results/SET-runs.jsonl`. The `results/` directory is next to
+`run.py`. In a `check` pass, arms that read the same columns give the same digest.
 
 Each published figure is the median `wall_s` of the repetitions of one arm.
 
@@ -78,23 +80,22 @@ Each published figure is the median `wall_s` of the repetitions of one arm.
 | No request limit, 23 to 26 s, about 1,700 requests in flight | pull request, issue | `all` | `async` |
 | Without the string columns, thread pool, 6.7 s | pull request, issue | `nostrings` | `s-sync-t32`, `s-sync-t64`, `s-sync-t128` |
 | Without the string columns, async with one client, 5.3 to 5.9 s | pull request, issue | `nostrings` | `s-async-lim32` to `s-async-lim256` |
-| String columns included, 13.7 s against 13.4 s | issue | `cols` | `sync-all`, `s-async64-all` |
+| String columns included, thread pool 13.7 s and async 13.4 s | issue | `cols` | `sync-all`, `s-async64-all` |
 | Async with one client for each store, 13.9 s | issue | `nostrings` | `async-lim64` |
 
 The `sdk` set has no published figure. It combines three changes: the read of category codes only,
-the async read, and a `observation_joinid` string array that pyarrow builds.
+the async read, and an `observation_joinid` string array that pyarrow builds.
 
 In the `all` set, the thread pool arm reads each column in its own task and then builds the
 dataframe of each store. The async arms of that set read each dataframe with one `read_elem_async`
-call. The `cols` and `nostrings` sets read each column with its own call in every arm, so that an
-arm can leave out the string columns.
+call. In the `cols` and `nostrings` sets, every arm reads each column with its own call, so an arm
+can leave out the string columns.
 
 ## Conditions of the published figures
 
 - The runs were in `us-west-2`, on one m7i.4xlarge instance (16 vCPU), in the region of the bucket.
-- The 103 stores hold 13,316,710 cells. They were an earlier write of the datasets in
-  `datasets-103.txt`, so the times on the current stores of these datasets can differ from the
-  published times.
+- The 103 stores hold 13,316,710 cells. The published runs read an earlier write of the datasets in
+  `datasets-103.txt`. Thus the times on the current stores can differ from the published times.
 - Each arm opens the stores before the timed part.
 - The figures of the pull request for all `obs` columns have two repetitions for each arm. The other
   figures are medians of five repetitions.
@@ -110,8 +111,8 @@ scripts run from a new environment. It does not repeat the published times.
 
 `direct_obs.py` reads `obs` of all stores of one organism into one dataframe. It allocates one array
 for each column from the cell counts of the catalog. Each store writes its part into the arrays, and
-the script maps the category codes of each store onto one category list. `get_obs` of the SDK reads
-one dataframe for each store and joins them with `anndata.concat`.
+the script maps the category codes of each store onto one category list. For comparison, `get_obs`
+of the SDK reads one dataframe for each store and joins the dataframes with `anndata.concat`.
 
 The script needs the Census 2 SDK, which needs anndata 0.13. Thus it runs in its own environment.
 

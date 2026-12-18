@@ -1,11 +1,15 @@
-"""Write stores.txt and listed.json from a Census 2 catalog, for the `sdk` set of run.py.
+"""Write stores.txt and listed.json, the inputs of run.py, from a Census 2 catalog.
 
     python make_listed.py CATALOG.parquet [N | DATASETS.txt]
 
 stores.txt holds the `store_uri` of each dataset of the catalog. With N, it holds the N datasets with the
-fewest cells. With a file of `dataset_id` values (one per line), it holds those datasets.
+fewest cells. With a file of `dataset_id` values (one on each line), it holds those datasets.
+
 listed.json holds, for each store, the sorted category list of each `obs` column that the catalog records.
-The codes-only read takes the categories from this file and reads only the codes from the store.
+Only the `sdk` set of run.py uses listed.json. Its codes-only read takes the categories from this file
+and reads only the codes from the store.
+
+The script writes the two files into the current directory.
 """
 
 import json
@@ -14,7 +18,7 @@ import sys
 import numpy as np
 import pandas as pd
 
-# The `obs` columns of which the catalog records the value set of each dataset.
+# The catalog records the value set of each dataset for these `obs` columns.
 PAIRS = (
     "assay",
     "cell_type",

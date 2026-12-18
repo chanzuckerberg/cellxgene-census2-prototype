@@ -1,16 +1,16 @@
-"""Read the `obs` of many stores into one frame, with no frame for each store.
+"""Read `obs` of all stores of one organism into one dataframe, without a dataframe for each store.
 
-A measurement script, not SDK code. `direct_obs` returns the frame that
-`Census.get_obs(organism)` returns, for a query with no cell filter:
+This file is a measurement script and is not part of the SDK. For a query with no cell
+filter, `direct_obs` returns the dataframe that `Census.get_obs(organism)` returns:
 
 - It allocates one array for each `obs` column before the read. The catalog gives
   the number of cells of each store, so each store has a fixed slice.
-- A worker reads the arrays of one store into the slices. For a categorical column
-  it reads the codes, and it takes the categories from the catalog row where the
-  row lists them.
+- A worker reads the arrays of one store into the slices of that store. For a
+  categorical column, the worker reads the codes. It takes the categories from the
+  catalog when the catalog lists them for the dataset, and from the store when not.
 - After the read, one pass maps the codes of each store onto one category list.
-- It makes no check that the cell key is unique or present. The writer checks the
-  key of each store on each write.
+- It does not check that the cell key is unique or present, because the writer
+  checks the key of each store on each write.
 
     python direct_obs.py CATALOG --mode direct --workers 32
     python direct_obs.py CATALOG --mode get_obs --workers 32
@@ -40,7 +40,7 @@ STRING_ENCODINGS = ("string-array", "nullable-string-array")
 
 
 def _strings(node: zarr.Array[Any] | zarr.Group) -> tuple[pa.Array, object]:
-    """One string column of a store as a pyarrow array, and the null of its dtype."""
+    """Return one string column of a store as a pyarrow array, with the null value of its dtype."""
     if node.attrs["encoding-type"] == "string-array":
         return pa.array(
             np.asarray(cast("zarr.Array[Any]", node)[:]).astype(object)
@@ -58,7 +58,7 @@ def _strings(node: zarr.Array[Any] | zarr.Group) -> tuple[pa.Array, object]:
 def direct_obs(
     census: census2_sdk.Census, organism: str, *, max_workers: int = 1
 ) -> pd.DataFrame:
-    """The `obs` of every cell of `organism`, equal to `census.get_obs(organism)`."""
+    """Return `obs` of every cell of `organism`, equal to `census.get_obs(organism)`."""
     rows = catalog.exclude(census.catalog, organism, None)
     records = cast("list[dict[str, Any]]", rows.to_dict("records"))
     if not records:
@@ -89,7 +89,7 @@ def direct_obs(
         return str(cast("zarr.Array[Any]", node).dtype)
 
     def allocate(obs: zarr.Group) -> None:
-        """Make the arrays of the result from the columns of the first store read."""
+        """Allocate the result arrays from the columns of the first store that a worker reads."""
         with lock:
             if columns:
                 return
@@ -160,9 +160,9 @@ def direct_obs(
     data: dict[str, Any] = {}
     for name in columns:
         if kinds[name] == "category":
-            # One list for the organism, by the rule of `anndata.concat`: a sorted union
-            # of the lists of the stores, then a natural sort, which is stable. When
-            # every store holds the same list, that list stays as it is.
+            # The organism gets one category list, by the rule of `anndata.concat`. When
+            # every store holds the same list, that list stays unchanged. If not, the code
+            # sorts the union of the store lists, then applies a stable natural sort.
             lists = cast("list[list[str]]", categories[name])
             if all(values == lists[0] for values in lists):
                 union = lists[0]
@@ -221,7 +221,8 @@ def main() -> int:
             flush=True,
         )
         if args.digest:
-            # Equal frames give equal sums. The hash of a categorical uses its values.
+            # Equal dataframes give equal sums. The hash of a categorical column uses
+            # its values, so the category codes do not change the sum.
             start = time.monotonic()
             rows = pd.util.hash_pandas_object(frame, index=True).to_numpy()
             total = int(rows.sum(dtype=np.uint64))

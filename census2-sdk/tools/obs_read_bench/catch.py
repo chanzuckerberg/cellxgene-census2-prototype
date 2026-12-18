@@ -1,13 +1,21 @@
-"""bench_obs.py plus a log of every fetch error the moment it happens, to find the root error of the async failures.
+"""Run bench_obs.py with a count of the requests and a log of each fetch error.
 
     python catch.py VARIANT [bench_obs options]
 
-Writes to stderr, flushed at once:
-  ERROR t=... where=... <traceback>  for every obstore error and every exception out of read_elem_async
-  STATS {...}                        at exit: requests, in-flight peak, longest request, loop lag,
-                                     peak fds and TCP sockets, fd limit
-obstore's request timeout (default 30 s) runs from the request start until the body is read, and zarr
-reads the body only when the loop resumes the coroutine, so a late resume can fail the request.
+The script writes these lines to stderr and flushes each line at once:
+  ERROR t=... where=... <traceback>  for each obstore error and each exception from read_elem_async
+  STATS {...}                        at exit: the requests, the peak of requests in flight, the
+                                     longest request, the loop lag, the peak of fds and TCP sockets,
+                                     and the fd limit
+
+Environment variables:
+  REQ_LIMIT=N       at most N requests in flight
+  SHARED_CLIENT=1   one obstore client for each bucket or HTTP host (default: one for each store)
+  RAISE_NOFILE=1    the soft fd limit goes up to the hard limit
+  OBS_TIMEOUT=120s  the request timeout of obstore (default 30 s)
+
+The request timeout of obstore runs from the start of the request until the body is read. zarr reads
+the body only when the loop resumes the coroutine, so a late resume can fail the request.
 """
 
 import atexit
@@ -118,7 +126,6 @@ def counted(name, wrap_resp):
     setattr(obstore, name, f)
 
 
-# Fix arms (env): RAISE_NOFILE=1 sets the soft fd limit to the hard limit; REQ_LIMIT=N caps requests in flight.
 if os.environ.get("RAISE_NOFILE"):
     resource.setrlimit(
         resource.RLIMIT_NOFILE, (resource.getrlimit(resource.RLIMIT_NOFILE)[1],) * 2
@@ -149,14 +156,15 @@ def tcp_inuse() -> int:
     return -1
 
 
-def sampler() -> None:  # peak fds and TCP sockets, every 50 ms
+def sampler() -> None:  # every 50 ms
     while True:
         S["fds_max"] = max(S.get("fds_max", 0), nfds())
         S["tcp_inuse_max"] = max(S.get("tcp_inuse_max", 0), tcp_inuse())
         time.sleep(0.05)
 
 
-def heartbeat() -> None:  # lag of zarr's loop: how late a 100 ms timer fires
+# The loop lag is the delay of a 100 ms timer on the loop of zarr.
+def heartbeat() -> None:
     from zarr.core.sync import _get_loop
 
     loop = _get_loop()
@@ -197,9 +205,8 @@ import bench_obs
 _store_of = bench_obs.store_of
 
 
-def store_of(
-    p,
-):  # http:// = local test server; OBS_TIMEOUT=120s overrides obstore's 30 s request timeout
+# An `http://` URI is a local test server, so its client must allow HTTP.
+def store_of(p):
     import zarr
 
     opts = {"allow_http": True} if str(p).startswith("http") else {}
@@ -219,11 +226,11 @@ def store_of(
 
 bench_obs.store_of = store_of
 
-# SHARED_CLIENT=1: one obstore client per bucket (or HTTP host) for all stores; each store opens at its prefix
-# with zarr's path=, so connections are reused across stores. Default: one client per store.
+# With SHARED_CLIENT=1, each store opens at its prefix through the `path=` of zarr. Thus the
+# stores of a bucket share the connections of one client.
 SHARED = bool(os.environ.get("SHARED_CLIENT"))
 if SHARED:
-    # argparse takes a prefix of an option name, and `--latency=MS`.
+    # argparse accepts a prefix of an option name and the form `--latency=MS`.
     if any(arg.startswith(("--o", "--l")) for arg in sys.argv[1:]):
         raise SystemExit("SHARED_CLIENT=1 takes no --open and no --latency")
     _shared, _lock = {}, threading.Lock()

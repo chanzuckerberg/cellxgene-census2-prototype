@@ -1,18 +1,24 @@
-"""Time reading all `obs` of many AnnData-Zarr stores: a thread pool against read_elem_async.
+"""Time the read of `obs` from many AnnData-Zarr stores with a thread pool or with `read_elem_async`.
 
-One variant per process, so each run starts cold in Python.
-Prints one JSON line: wall time, CPU time (user + sys, all threads), peak RSS.
+Each process runs one variant, so each run starts in a new Python interpreter. The script prints one
+JSON line with the wall time, the CPU time (user and system, all threads), and the peak RSS.
 
     python bench_obs.py VARIANT --stores FILE [--n N] [--open] [--latency MS]
 
---stores reads store paths or s3:// URIs from FILE, one per line.
-An s3:// store opens through zarr's ObjectStore over obstore.store.from_url.
---open includes opening the stores in the timed region.
---latency wraps each store in zarr's LatencyStore: MS milliseconds before every `get`
-(a stand-in for object-store latency, not a measurement of S3).
+`--stores` names a file with one store path or `s3://` URI on each line. An `s3://` store opens
+through the `ObjectStore` of zarr on an obstore client.
 
-Environment: THREADS (default 32), COLS (all | nostrings | sdk0 | sdk1 | sdk2), READ (plain | codes),
-LISTED (file from make_listed.py, for READ=codes), CHECK=1 (print a digest of the frames).
+`--open` includes the open of the stores in the timed part.
+`--latency` puts each store in the `LatencyStore` of zarr, which waits MS milliseconds before each
+`get`. This delay is a model of the latency of an object store. It is not a measurement of S3.
+
+Environment variables:
+  THREADS  the size of the thread pool, and the store limit of `async-gather-32` and
+           `async-cols-32` (default 32)
+  COLS     the column selection: all, nostrings, sdk0, sdk1, or sdk2
+  READ     plain or codes
+  LISTED   the file that make_listed.py writes, for READ=codes
+  CHECK    1 adds a digest of the dataframes to the JSON line
 """
 
 from __future__ import annotations
@@ -59,7 +65,7 @@ def open_sync(p: Path | str) -> zarr.Group:
 def sync_threads(
     paths: list[Path], groups: list[zarr.Group] | None
 ) -> list[pd.DataFrame]:
-    """Census 2 SDK pattern: one task per column, then join columns per store."""
+    """Read each column in its own task, then build the dataframe of each store."""
     with ThreadPoolExecutor(THREADS) as pool:
         if groups is None:
             groups = list(pool.map(open_sync, paths))
@@ -84,7 +90,7 @@ def sync_threads(
 def sync_threads_df(
     paths: list[Path], groups: list[zarr.Group] | None
 ) -> list[pd.DataFrame]:
-    """One task per store, each reads the whole `obs` with sync read_elem."""
+    """Read `obs` of each store in one task with the sync `read_elem`."""
     with ThreadPoolExecutor(THREADS) as pool:
         if groups is None:
             return list(pool.map(lambda p: ad.io.read_elem(open_sync(p)["obs"]), paths))
@@ -94,10 +100,9 @@ def sync_threads_df(
 def async_gather(
     paths: list[Path], groups: list[zarr.Group] | None, bound: int | None = None
 ) -> list[pd.DataFrame]:
-    """One coroutine per store, all gathered on zarr's loop, at most `bound` stores at a time."""
-    obs = (
-        None if groups is None else [g["obs"] for g in groups]
-    )  # sync lookups off zarr's loop
+    """Read `obs` of each store in one coroutine, with at most `bound` stores at one time."""
+    # The sync lookups run here, before the coroutines start on the loop of zarr.
+    obs = None if groups is None else [g["obs"] for g in groups]
 
     async def main():
         sem = asyncio.Semaphore(bound or len(paths))
@@ -117,22 +122,20 @@ def async_gather(
 def async_gather_32(
     paths: list[Path], groups: list[zarr.Group] | None
 ) -> list[pd.DataFrame]:
-    """As async-gather, at most 32 stores in flight (like the 32 threads)."""
+    """Read as `async_gather`, with at most THREADS stores at one time."""
     return async_gather(paths, groups, bound=THREADS)
 
 
 import hashlib
 import os
 
-COLS = os.environ.get(
-    "COLS", "all"
-)  # all | nostrings (drop the string-encoded columns and the index)
+COLS = os.environ.get("COLS", "all")
 STRINGS = ("string", "string-array", "nullable-string-array")
 DROPPED: set = set()
 
 
 def names_of(obs) -> list:
-    """The columns to read: column-order plus the index; without the string-encoded ones for COLS=nostrings."""
+    """Return `column-order` and the index column, without the string columns for COLS=nostrings."""
     names = [*_read_attr(obs.attrs, "column-order"), _read_attr(obs.attrs, "_index")]
     if COLS == "all":
         return names
@@ -142,7 +145,7 @@ def names_of(obs) -> list:
 
 
 def sync_cols(paths, groups):
-    """One task per column on a 32-thread pool; one frame per store (no index)."""
+    """Read each column in its own task. The dataframe of each store keeps the default index."""
     with ThreadPoolExecutor(THREADS) as pool:
         jobs = []
         for g in groups:
@@ -154,13 +157,12 @@ def sync_cols(paths, groups):
 
 
 def async_cols_32(paths, groups):
-    """One coroutine per store, at most 32 stores at a time; its columns gathered with read_elem_async."""
+    """Read each store in one coroutine, at most THREADS at one time, with one call for each column."""
     nodes = []
     for g in groups:
         obs = g["obs"]
-        nodes.append(
-            [(k, obs[k]) for k in names_of(obs)]
-        )  # sync lookups off zarr's loop
+        # The sync lookups run here, before the coroutines start on the loop of zarr.
+        nodes.append([(k, obs[k]) for k in names_of(obs)])
 
     async def main():
         sem = asyncio.Semaphore(THREADS)
@@ -185,9 +187,12 @@ def frames_digest(dfs) -> str:
     return h.hexdigest()[:16]
 
 
-# ---- The codes-only read (categories from the catalog, see make_listed.py) on the thread pool and on the async path.
-# COLS here: sdk0 = column-order without the joinid (no index); sdk1 = with the joinid, anndata's string read;
-# sdk2 = with the joinid, the string array built through pyarrow. READ=plain|codes (env).
+# The `sdk` variants read the columns of `column-order`, so the dataframe keeps the default index.
+# For a categorical column that the file of make_listed.py lists, READ=codes reads only the codes
+# and takes the categories from that file. COLS selects the read of `observation_joinid`:
+#   sdk0  the variant leaves the column out
+#   sdk1  anndata reads the string array
+#   sdk2  pyarrow builds the string array from `values` and `mask`
 import numpy as np
 import pyarrow as pa
 
@@ -254,7 +259,7 @@ def read_one_sync(node, name, listed):
 
 
 def plan(node, name, listed):
-    """What to read for one column, with every sync lookup done here, off zarr's loop."""
+    """Return what to read for one column. The sync lookups run here, outside the loop of zarr."""
     if is_codes(node, name, listed):
         return (
             "codes",
@@ -290,7 +295,7 @@ async def read_one_async(p):
 
 
 def sync_sdk(paths, groups):
-    """As the SDK: one task per store on the thread pool, its columns one after the other."""
+    """Read each store in one task and its columns one after the other, as `get_obs` of the SDK does."""
 
     def one(i):
         obs, listed = groups[i]["obs"], listed_of(paths[i])
@@ -303,14 +308,14 @@ def sync_sdk(paths, groups):
 
 
 def async_sdk_32(paths, groups):
-    """One coroutine per store, at most 32 stores at a time, its columns gathered."""
+    """Read each store in one coroutine, at most THREADS at one time, and its columns together."""
     nodes = []
     for i, g in enumerate(groups):
         obs, listed = g["obs"], listed_of(paths[i])
         nodes.append([(k, plan(obs[k], k, listed)) for k in sdk_names(obs)])
 
     async def main():
-        sem = asyncio.Semaphore(32)
+        sem = asyncio.Semaphore(THREADS)
 
         async def one(i):
             async with sem:
@@ -337,7 +342,6 @@ VARIANTS = {
 }
 
 
-# The column selections that each kind of variant reads.
 COLS_OF = {
     "threads": ("all",),
     "gather": ("all",),
@@ -352,7 +356,7 @@ def cpu_s() -> float:
 
 
 def peak_mb() -> float:
-    # ru_maxrss: bytes on macOS, KiB on Linux
+    # `ru_maxrss` is in bytes on macOS and in KiB on Linux.
     scale = 1 if sys.platform == "darwin" else 1024
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale / 1e6
 
@@ -380,12 +384,13 @@ def main() -> None:
     ]
     if not paths or (args.n is not None and len(paths) != args.n):
         raise SystemExit(f"{args.stores} gives {len(paths)} stores")
-    sync(asyncio.sleep(0))  # start zarr's loop thread outside the timed region
+    sync(asyncio.sleep(0))  # starts the loop thread of zarr before the timed part
     if kind == "sdk":
-        listed_of(paths[0])  # load the category file one time, outside the timed region
+        listed_of(paths[0])  # loads the category file before the timed part
     if args.open:
         groups = None
-    else:  # outside the timed part; threads only to shorten the S3 runs
+    else:
+        # This open is outside the timed part. The thread pool only shortens the open of S3 stores.
         with ThreadPoolExecutor(THREADS) as pool:
             groups = list(pool.map(open_sync, paths))
     rss0 = peak_mb()

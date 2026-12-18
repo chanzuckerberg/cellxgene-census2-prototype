@@ -1,16 +1,23 @@
-"""Run the arms of one set in fresh processes, in a random order per repetition.
+"""Run the arms of one set, each in a new process, in a random order for each repetition.
 
     python run.py REPS check|time SET STORES_FILE
 
-`check` adds a digest of the frames to each row, so the arms of a set can be compared.
-Rows go to results/SET-check.jsonl or results/SET-runs.jsonl, and the stderr of each run to results/.
-Each arm is (variant of bench_obs.py, environment of the run). The AWS settings come from the environment.
+An arm is one variant of bench_obs.py and the environment variables of its run.
+`check` adds a digest of the dataframes to each result, so you can compare the arms of a set.
+
+The script appends one JSON line for each run to results/SET-check.jsonl or results/SET-runs.jsonl.
+The results/ directory is next to this script, and it also receives the stderr of each run.
+The AWS settings come from the environment of the caller.
 
 Sets:
-  all        every `obs` column and the index: thread pool, async with a limit and a shared client, async as is
-  cols       one task per column, with and without the string columns, client per store and shared
-  nostrings  without the string columns: thread pool at 32/64/128 threads, async at limits 32 to 256
-  sdk        plain or codes-only read, thread pool or async, joinid none / anndata / pyarrow; needs listed.json next to STORES_FILE
+  all        every `obs` column and the index: thread pool, async with a request limit and a shared
+             client, async with no request limit
+  cols       one read for each column, with and without the string columns, with one client for each
+             store and with a shared client
+  nostrings  without the string columns: thread pool with 32, 64, and 128 threads, async with request
+             limits from 32 to 256
+  sdk        plain or codes-only read, thread pool or async, `observation_joinid` left out, read by
+             anndata, or built by pyarrow. This set needs listed.json next to STORES_FILE.
 """
 
 import json
@@ -38,10 +45,8 @@ SETS: dict[str, dict[str, tuple[str, dict[str, str]]]] = {}
 SETS["all"] = {
     "sync": ("sync-threads", {}),
     "s-async-req64": ("async-gather-32", {"SHARED_CLIENT": "1", "REQ_LIMIT": "64"}),
-    "async": (
-        "async-gather-32",
-        {},
-    ),  # no request limit: about 1,700 requests in flight on 103 stores
+    # This arm has no request limit. It had about 1,700 requests in flight on 103 stores.
+    "async": ("async-gather-32", {}),
 }
 cols = {}
 for c in ("all", "nostrings"):
@@ -82,7 +87,7 @@ SETS["sdk"] = sdk
 
 
 def counters() -> dict:
-    """ENA allowance counters of an EC2 instance (cumulative): DNS and other link-local drops, bandwidth, pps."""
+    """Return the cumulative ENA allowance counters of an EC2 instance, or an empty dict elsewhere."""
     try:
         iface = subprocess.run(
             ["ip", "-o", "route", "get", "8.8.8.8"],
@@ -119,6 +124,8 @@ arms = SETS[tag]
 base = {k: v for k, v in os.environ.items() if k not in ARM_KEYS}
 # make_listed.py writes the category file next to the store list.
 base["LISTED"] = str(Path(stores).with_name("listed.json"))
+if tag == "sdk" and not Path(base["LISTED"]).is_file():
+    raise SystemExit(f"the sdk set needs {base['LISTED']}, which make_listed.py writes")
 OUT.mkdir(exist_ok=True)
 for rep in range(reps):
     for arm in random.Random(rep).sample(sorted(arms), len(arms)):
@@ -145,9 +152,8 @@ for rep in range(reps):
                     env=base | extra | ({"CHECK": "1"} if check else {}),
                     timeout=900,
                 )
-            except (
-                subprocess.TimeoutExpired
-            ) as e:  # a hung run is a finding: record it and go on
+            except subprocess.TimeoutExpired as e:
+                # A run that exceeds the timeout is a result, so the script records it and continues.
                 p = subprocess.CompletedProcess(e.cmd, -9, stdout="")
         lines = err.read_text().splitlines()
         stats = next(
