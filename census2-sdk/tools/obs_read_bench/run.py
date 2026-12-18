@@ -130,7 +130,7 @@ OUT.mkdir(exist_ok=True)
 for rep in range(reps):
     for arm in random.Random(rep).sample(sorted(arms), len(arms)):
         variant, extra = arms[arm]
-        err = OUT / f"{tag}-{arm}-{'check' if check else rep}.err"
+        err = OUT / f"{tag}-{arm}-{'check-' if check else ''}{rep}.err"
         c0 = counters()
         t0 = time.perf_counter()
         with err.open("w") as f:
